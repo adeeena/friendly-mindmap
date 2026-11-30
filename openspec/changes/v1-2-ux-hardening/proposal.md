@@ -16,6 +16,8 @@ User testing on desktop and phone surfaced a batch of interaction bugs and missi
 - **Notes panel**: the note editor scrolls within a bounded height instead of overflowing the panel.
 - **Rich text**: notes and node text support fenced code blocks (```) in the editor, sanitizer, and Markdown/HTML/plain exports.
 - **Board naming**: creating or renaming a board with an empty name defaults to "Board YYYY-MM-DD HH:mm" (local time); creating or renaming to a name that already exists (case-sensitive) is rejected with an inline error.
+- **Root emphasis and one-sided layout** (+1): root nodes are visually distinguished, and the layout modes pin the root at the tree's start edge — Horizontal = root at left-center with everything to the right only, Vertical = root at top-center with everything below only.
+- **Send root subtree to another board** (+2): the context menu of a root node offers "Send to board…" to move the root and all descendants (with attachments and internal links) to another board after confirmation.
 - **Integration test account**: a dedicated `e2e` account exists on the deployed stack (aether, 192.168.88.100) and stack-e2e is wired to consume credentials via environment variables.
 
 Delete-with-confirmation for boards already exists and is covered by the `board-persistence` spec; no change needed there (regression coverage only).
@@ -30,6 +32,8 @@ Delete-with-confirmation for boards already exists and is covered by the `board-
 - `canvas-viewport`: context/edge menus clamped to the viewport; single-tap edit on already-selected nodes; camera stability on add/edit (no jumps, minimal reveal pan).
 - `node-content`: fenced code blocks in rich text; notes editor bounded scroll; attachment drop zone in the notes panel; paste-files-with-confirmation; emoji catalog additions (🐭, 🛍️) and keyword search in the emoji picker.
 - `board-persistence`: board create/rename naming rules — timestamped default name and case-sensitive duplicate rejection.
+- `auto-layout`: root-node visual emphasis; one-sided layout modes pinning the root at the left-center (Horizontal) or top-center (Vertical) edge of its tree.
+- `mindmap-structure`: "Send to board…" on root nodes moves the whole subtree (nodes, attachments, internal links) to another board after confirmation.
 
 ## Impact
 

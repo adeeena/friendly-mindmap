@@ -46,9 +46,22 @@
 - [ ] 7.2 Wire `STACK_URL=https://mindmap.adena.dev`, `STACK_ADMIN_USER/PASSWORD` (and `STACK_BASIC_USER/PASSWORD` via a second bootstrapped account if the harness needs a non-admin) plus `STACK_STATE_FILE` for `web/stack-e2e/loop.spec.ts`; document the env contract in the repo (docs or CI variable names only, never the password)
 - [ ] 7.3 Run `STACK_URL=... npx playwright test web/stack-e2e` against the deployed stack with the e2e account and confirm the loop passes
 
-## 8. Verification
+## 9. Root emphasis and one-sided layout (+1)
 
-- [ ] 8.1 `cd web && npm test` (jest unit suite) green
-- [ ] 8.2 `cd web && npx playwright test` (chromium, webkit, mobile projects) green, including new scenarios
-- [ ] 8.3 `cd web && npm run build` green; AXE checks in a11y-ux.spec.ts still pass
-- [ ] 8.4 `openspec validate --change v1-2-ux-hardening` clean
+- [ ] 9.1 Add a `root` style for parentless nodes in `ui/node-view.ts` + `styles/_editor.scss` (accent fill, semibold, AA contrast in both themes)
+- [ ] 9.2 Lock the one-sided anchoring with unit tests in `layout/layout.spec.ts`: Horizontal => root is leftmost and vertically centered on its children block, Vertical => root topmost and horizontally centered; Balanced unchanged
+- [ ] 9.3 e2e: root renders with the emphasis style; switching direction to Horizontal keeps all children strictly right of the root
+
+## 10. Send root subtree to another board (+2)
+
+- [ ] 10.1 Add "Send to board…" to the node context menu in `ui/editor-shell.ts`, visible only when the node has no parent
+- [ ] 10.2 Implement the move in `persistence/board-session.ts` (or a dedicated method): copy subtree + internal links, paste as new root on the target board, copy attachment blobs with fresh ids, delete subtree from source (dropping dangling cross-links), save both boards; confirmation dialog before executing; board picker excludes the current board
+- [ ] 10.3 i18n keys (en/fr/hu) for the menu item, dialog and errors
+- [ ] 10.4 Unit tests for the move (structure, attachments, links dropped/kept) and e2e: send root to another board, verify both boards afterwards
+
+## 11. Verification
+
+- [ ] 11.1 `cd web && npm test` (jest unit suite) green
+- [ ] 11.2 `cd web && npx playwright test` (chromium, webkit, mobile projects) green, including new scenarios
+- [ ] 11.3 `cd web && npm run build` green; AXE checks in a11y-ux.spec.ts still pass
+- [ ] 11.4 `openspec validate --change v1-2-ux-hardening` clean
