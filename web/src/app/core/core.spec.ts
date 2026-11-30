@@ -19,7 +19,7 @@ import {
 import { History } from './history';
 import { resolveStyles } from './inheritance';
 import { BoardDoc, createBoard, textDoc } from './model';
-import { richToHtml, richToPlain, sanitizeRichDoc } from './rich-text';
+import { richToHtml, richToMarkdown, richToPlain, sanitizeRichDoc } from './rich-text';
 
 describe('content and style commands', () => {
   it('sets and clears node properties', () => {
@@ -185,6 +185,32 @@ describe('rich text', () => {
     expect(html).toContain('&lt;b&gt;');
     expect(html).toContain('href="https://a.b"');
     expect(html).toContain('rel="noopener noreferrer"');
+  });
+
+  it('keeps code blocks through sanitize and renders them in html, markdown and plain text', () => {
+    const doc = sanitizeRichDoc({
+      type: 'doc',
+      content: [
+        { type: 'paragraph', content: [{ type: 'text', text: 'before' }] },
+        { type: 'codeBlock', attrs: { language: 'ts' }, content: [{ type: 'text', text: 'const a = 1 < 2;' }] },
+        { type: 'paragraph', content: [{ type: 'text', text: 'after' }] },
+      ],
+    });
+    expect(doc.content?.[1].type).toBe('codeBlock');
+    expect((doc.content?.[1] as { attrs?: unknown }).attrs).toBeUndefined();
+    expect(richToHtml(doc)).toContain('<pre><code>const a = 1 &lt; 2;</code></pre>');
+    expect(richToMarkdown(doc)).toBe('before\n```\nconst a = 1 < 2;\n```\nafter');
+    expect(richToPlain(doc)).toBe('before\nconst a = 1 < 2;\nafter');
+  });
+
+  it('drops unknown block types but keeps codeBlock text safe from html injection', () => {
+    const doc = sanitizeRichDoc({
+      type: 'doc',
+      content: [{ type: 'codeBlock', content: [{ type: 'text', text: '<img src=x onerror=alert(1)>' }] }],
+    });
+    const html = richToHtml(doc);
+    expect(html).toContain('&lt;img');
+    expect(html).not.toContain('<img');
   });
 
   it('preserves and renders underline marks', () => {

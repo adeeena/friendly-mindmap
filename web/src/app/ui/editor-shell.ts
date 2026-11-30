@@ -17,7 +17,7 @@ import { EditorStore } from '../editor/editor-store';
 import { MessageKey, Msg, t, tm } from '../i18n';
 import { BoardSession } from '../persistence/board-session';
 import { WorkspaceSession } from '../persistence/workspace-session';
-import { BoardSwitcher } from './board-dialogs';
+import { BoardSwitcher, confirmDialog } from './board-dialogs';
 import { AccountActions } from './account-actions';
 import { CommandPalette } from './command-palette';
 import { ContextToolbar } from './context-toolbar';
@@ -71,6 +71,7 @@ const COMMAND_TEXT: Record<string, [label: MessageKey, group: MessageKey]> = {
   'node.addSibling': ['cmd.addSibling', 'group.node'],
   'node.collapse': ['cmd.collapse', 'group.node'],
   'notes.toggle': ['cmd.notes', 'group.node'],
+  'node.sendToBoard': ['menu.sendToBoard', 'group.node'],
   'node.checklist': ['cmd.convertChecklist', 'group.node'],
   'node.todo': ['cmd.toggleTodo', 'group.node'],
   'node.resetPosition': ['cmd.resetPosition', 'group.node'],
@@ -159,8 +160,8 @@ function localized(c: Command): Command {
           <bm-edge-menu />
         }
         @if (store.contextMenu(); as menu) {
-          <div class="bm-menu bm-panel bm-context-menu" role="menu" [attr.aria-label]="t('shell.nodeMenu')" [style.left.px]="menu.x" [style.top.px]="menu.y" (keydown.escape)="closeMenu()">
-            @for (item of menuItems; track item.id) {
+          <div class="bm-menu bm-panel bm-context-menu bm-node-menu" role="menu" [attr.aria-label]="t('shell.nodeMenu')" [style.left.px]="menu.x" [style.top.px]="menu.y" (keydown.escape)="closeMenu()">
+            @for (item of menuItems(); track item.id) {
               <button type="button" class="bm-button" role="menuitem" (click)="runMenu(item.id)">{{ t(item.label) }}</button>
             }
           </div>
@@ -179,6 +180,7 @@ function localized(c: Command): Command {
             <span class="bm-corner-sep" aria-hidden="true"></span>
             <button type="button" class="bm-button" data-view-control="minimap" [attr.aria-label]="t('view.minimap')" [attr.aria-pressed]="store.settings().minimap" [attr.title]="tip(t('view.minimap'), 'toggle.minimap')" (click)="registry.run('toggle.minimap')"><bm-icon name="minimap" /></button>
             <button type="button" class="bm-button" data-view-control="tags" [attr.aria-label]="t('view.tags')" [attr.aria-pressed]="store.tagFilter().length > 0" [attr.title]="t('view.tags')" (click)="registry.run('tags.manage')"><bm-icon name="tag" /></button>
+            <button type="button" class="bm-button bm-hand-toggle" data-view-control="hand" [attr.aria-label]="t('tool.hand')" [attr.aria-pressed]="store.tool() === 'hand'" [attr.title]="tip(t('cmd.handPan'), 'tool.hand')" (click)="registry.run('tool.hand')"><bm-icon name="hand" /></button>
           </div>
         </div>
       </div>
@@ -226,16 +228,23 @@ export class EditorShell {
       (m): m is Msg => !!m,
     ),
   );
-  protected readonly menuItems: { id: string; label: MessageKey }[] = [
-    { id: 'node.edit', label: 'cmd.editText' },
-    { id: 'node.addChild', label: 'cmd.addChild' },
-    { id: 'node.addSibling', label: 'cmd.addSibling' },
-    { id: 'node.collapse', label: 'cmd.collapse' },
-    { id: 'edit.duplicate', label: 'cmd.duplicate' },
-    { id: 'notes.toggle', label: 'cmd.notes' },
-    { id: 'export.checklist', label: 'menu.exportChecklist' },
-    { id: 'edit.delete', label: 'common.delete' },
-  ];
+  protected readonly menuItems = computed(() => {
+    const items: { id: string; label: MessageKey }[] = [
+      { id: 'node.edit', label: 'cmd.editText' },
+      { id: 'node.addChild', label: 'cmd.addChild' },
+      { id: 'node.addSibling', label: 'cmd.addSibling' },
+      { id: 'node.collapse', label: 'cmd.collapse' },
+      { id: 'edit.duplicate', label: 'cmd.duplicate' },
+      { id: 'notes.toggle', label: 'cmd.notes' },
+    ];
+    // Only root nodes can be sent (with all descendants) to another board.
+    const menu = this.store.contextMenu();
+    if (menu && !this.store.doc().nodes[menu.nodeId]?.parentId) {
+      items.push({ id: 'node.sendToBoard', label: 'menu.sendToBoard' });
+    }
+    items.push({ id: 'export.checklist', label: 'menu.exportChecklist' }, { id: 'edit.delete', label: 'common.delete' });
+    return items;
+  });
 
   constructor() {
     const destroyRef = inject(DestroyRef);
@@ -253,7 +262,18 @@ export class EditorShell {
     void this.workspace.init(destroyRef);
     effect(() => {
       const menu = this.store.contextMenu();
-      if (menu) setTimeout(() => this.host.nativeElement.querySelector<HTMLElement>('.bm-context-menu button')?.focus());
+      if (menu) {
+        setTimeout(() => {
+          const el = this.host.nativeElement.querySelector<HTMLElement>('.bm-node-menu');
+          if (!el) return;
+          // Keep the whole menu inside the viewport on both axes.
+          const vp = this.store.viewport();
+          const x = Math.min(Math.max(4, menu.x), Math.max(4, vp.w - el.offsetWidth - 4));
+          const y = Math.min(Math.max(4, menu.y), Math.max(4, vp.h - el.offsetHeight - 4));
+          if (x !== menu.x || y !== menu.y) this.store.contextMenu.set({ ...menu, x, y });
+          el.querySelector<HTMLElement>('button')?.focus();
+        });
+      }
     });
   }
 
@@ -297,6 +317,12 @@ export class EditorShell {
 
   protected openBoards(): void {
     this.modal(BoardSwitcher, { ariaLabelledBy: 'bm-boards-title' });
+  }
+
+  /** New board with an empty name gets a timestamped default; duplicates are refused with a toast. */
+  private async newBoard(): Promise<void> {
+    const r = await this.session.create('');
+    if (!r.ok) this.toaster.show(t('boards.nameTaken', { name: r.name }), 'warning');
   }
 
   private openExport(tab?: ExportTab): void {
@@ -352,7 +378,12 @@ export class EditorShell {
   }
 
   protected runMenu(id: string): void {
+    const menu = this.store.contextMenu();
     this.closeMenu();
+    if (id === 'node.sendToBoard' && menu) {
+      this.modal(BoardSwitcher, { ariaLabelledBy: 'bm-boards-title', data: { mode: 'send-subtree' as const, rootId: menu.nodeId } });
+      return;
+    }
     this.registry.run(id);
   }
 
@@ -380,8 +411,34 @@ export class EditorShell {
 
   protected onPaste(e: ClipboardEvent): void {
     if (!this.canvasClipboard(e) || this.store.readOnly()) return;
+    const files = Array.from(e.clipboardData?.files ?? []);
+    if (files.length) {
+      e.preventDefault();
+      void this.pasteFiles(files);
+      return;
+    }
     e.preventDefault();
     this.store.paste(e.clipboardData?.getData('text/plain') ?? null);
+  }
+
+  /** Ctrl/Cmd+V with files on the clipboard: confirm, then attach them to the selected node. */
+  private async pasteFiles(files: File[]): Promise<void> {
+    const ids = this.store.selectedIds();
+    if (ids.length !== 1) {
+      this.toaster.show(t('toast.pasteNeedsNode'), 'warning');
+      return;
+    }
+    const nodeId = ids[0];
+    const ok = await confirmDialog(this.dialog, {
+      title: t('paste.filesTitle'),
+      message: t('paste.filesMessage', { count: files.length, names: files.map((f) => f.name).join(', '), node: this.store.label(nodeId) }),
+      confirm: t('paste.attach'),
+    });
+    if (!ok) return;
+    for (const f of files) {
+      const r = await this.session.attach(nodeId, f);
+      this.toaster.show(r.ok ? t('toast.attached', { name: f.name }) : r.reason, r.ok ? 'info' : 'error');
+    }
   }
 
   // ------------------------------------------------------------ file drop
@@ -416,7 +473,7 @@ export class EditorShell {
     const dir = (d: 'horizontal' | 'vertical' | 'balanced') => () => s.updateSettings({ direction: d });
     const cmds: Command[] = [
       { id: 'tool.pointer', label: 'Pointer', group: 'Tools', keys: ['p', 'v'], run: () => s.setTool('pointer') },
-      { id: 'tool.hand', label: 'Hand (pan)', group: 'Tools', keys: ['h'], run: () => s.setTool('hand') },
+      { id: 'tool.hand', label: 'Hand (pan)', group: 'Tools', keys: ['h'], run: () => s.setTool(s.tool() === 'hand' ? 'pointer' : 'hand') },
       { id: 'tool.node', label: 'New node', group: 'Tools', keys: ['n'], run: () => s.setTool('node'), enabled: editable },
       { id: 'tool.connect', label: 'New connection', group: 'Tools', keys: ['c'], run: () => s.setTool('connect'), enabled: editable },
       { id: 'toggle.snap', label: 'Toggle snap to grid', group: 'View', keys: ['g'], run: () => s.updateSettings({ snap: !s.settings().snap }), enabled: editable },
@@ -503,7 +560,7 @@ export class EditorShell {
       }) },
       { id: 'tags.clear', label: 'Clear tag filter', group: 'Tags', run: () => s.tagFilter.set([]), enabled: () => s.tagFilter().length > 0 },
       { id: 'boards.open', label: 'Switch board…', group: 'Boards', run: () => this.openBoards() },
-      { id: 'boards.new', label: 'New board', group: 'Boards', run: () => void this.session.create(t('board.untitled')) },
+      { id: 'boards.new', label: 'New board', group: 'Boards', run: () => void this.newBoard() },
       { id: 'boards.rename', label: 'Rename board', group: 'Boards', run: () => this.openBoards(), enabled: editable },
       {
         id: 'node.resetPosition',

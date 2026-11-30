@@ -1,9 +1,10 @@
 import { TestBed } from '@angular/core/testing';
+import * as cmd from '../core/commands';
 import { removeAttachment } from '../core/commands';
 import { createBoard, createNode, ROOT_KEY, SCHEMA_VERSION } from '../core/model';
 import { EditorStore } from '../editor/editor-store';
 import { BOARD_REPOSITORY, MemoryBoardRepository } from './board-repository';
-import { BoardSession } from './board-session';
+import { BoardSession, defaultBoardName } from './board-session';
 
 describe('guest attachment session', () => {
   let repo: MemoryBoardRepository;
@@ -242,5 +243,108 @@ describe('guest attachment session', () => {
       expect(currentFiles()).toBeUndefined();
       expect(await repo.listAttachmentIds('guest')).toEqual([original.id]);
     });
+  });
+});
+
+describe('board naming rules', () => {
+  let repo: MemoryBoardRepository;
+  let session: BoardSession;
+
+  beforeEach(() => {
+    localStorage.clear();
+    repo = new MemoryBoardRepository();
+    TestBed.configureTestingModule({ providers: [{ provide: BOARD_REPOSITORY, useValue: repo }] });
+    session = TestBed.inject(BoardSession);
+    TestBed.inject(EditorStore);
+  });
+
+  it('defaultBoardName formats "Board YYYY-MM-DD HH:mm" in local time', () => {
+    const d = new Date(2026, 10, 10, 15, 4, 0);
+    expect(defaultBoardName(d.getTime())).toBe('Board 2026-11-10 15:04');
+  });
+
+  it('create with an empty name gets a timestamped default', async () => {
+    await session.init();
+    const r = await session.create('   ');
+    expect(r.ok).toBe(true);
+    expect(r.name).toMatch(/^Board \d{4}-\d{2}-\d{2} \d{2}:\d{2}$/);
+  });
+
+  it('rejects duplicate names case-sensitively on create and rename; allows different case and self-rename', async () => {
+    await session.init();
+    const a = await session.create('Trip');
+    expect(a.ok).toBe(true);
+    expect(await session.create('Trip')).toEqual({ ok: false, reason: 'duplicate', name: 'Trip' });
+    const lower = await session.create('trip');
+    expect(lower.ok).toBe(true);
+    expect((await session.rename(lower.id!, 'Trip')).ok).toBe(false);
+    expect((await session.rename(a.id!, 'Trip')).ok).toBe(true);
+    const empty = await session.rename(a.id!, '  ');
+    expect(empty.ok).toBe(true);
+    expect(empty.name).toMatch(/^Board \d{4}-\d{2}-\d{2} \d{2}:\d{2}$/);
+  });
+});
+
+describe('moveSubtreeToBoard', () => {
+  let repo: MemoryBoardRepository;
+  let session: BoardSession;
+  let store: EditorStore;
+
+  beforeEach(() => {
+    localStorage.clear();
+    repo = new MemoryBoardRepository();
+    TestBed.configureTestingModule({ providers: [{ provide: BOARD_REPOSITORY, useValue: repo }] });
+    session = TestBed.inject(BoardSession);
+    store = TestBed.inject(EditorStore);
+  });
+
+  const text = (s: string) => ({ type: 'doc' as const, content: [{ type: 'paragraph' as const, content: [{ type: 'text' as const, text: s }] }] });
+
+  it('moves a root subtree with attachments to another board and drops dangling links', async () => {
+    await session.init();
+    const root = store.createRootAt({ x: 0, y: 0 }, { edit: false });
+    const child = store.addChild(root, false);
+    const other = store.createRootAt({ x: 400, y: 0 }, { edit: false });
+    store.mutate((d) => {
+      cmd.setText(d, root, text('Root'));
+      cmd.setText(d, child, text('Child'));
+      cmd.addLink(d, child, other);
+    }, { label: 'setup' });
+    await session.attach(root, new File(['hello'], 'a.txt', { type: 'text/plain' }));
+    await session.flush();
+    const srcId = store.doc().id;
+    const oldAttId = store.doc().nodes[root].attachments![0].id;
+
+    const targetDoc = createBoard('Target', 'target-id');
+    await repo.save({ id: 'target-id', name: 'Target', schemaVersion: SCHEMA_VERSION, updatedAt: Date.now(), doc: targetDoc, camera: { x: 0, y: 0, zoom: 1 } }, null);
+    await session.refreshList();
+
+    const r = await session.moveSubtreeToBoard(root, 'target-id');
+    expect(r).toEqual({ moved: 2 });
+
+    const t = (await repo.load('target-id'))!;
+    const tNodes = Object.values(t.doc.nodes);
+    expect(tNodes).toHaveLength(2);
+    const tRoot = tNodes.find((n) => !n.parentId)!;
+    expect(cmd.childrenOf(t.doc, tRoot.id)).toHaveLength(1);
+    expect(tRoot.attachments).toHaveLength(1);
+    expect(tRoot.attachments![0].id).not.toBe(oldAttId);
+    expect((await repo.getAttachment('target-id', tRoot.attachments![0].id))!.size).toBe(5);
+    // The link to the node that stayed behind is not carried over.
+    expect(Object.keys(t.doc.links)).toHaveLength(0);
+
+    await session.flush();
+    const s = (await repo.load(srcId))!;
+    expect(s.doc.nodes[root]).toBeUndefined();
+    expect(s.doc.nodes[other]).toBeDefined();
+    expect(Object.keys(s.doc.links)).toHaveLength(0);
+  });
+
+  it('refuses non-root nodes', async () => {
+    await session.init();
+    const root = store.createRootAt({ x: 0, y: 0 }, { edit: false });
+    const child = store.addChild(root, false);
+    await session.flush();
+    await expect(session.moveSubtreeToBoard(child, 'whatever')).resolves.toBeNull();
   });
 });

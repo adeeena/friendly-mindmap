@@ -83,3 +83,26 @@ test('two-finger pinch zooms', async ({ page }) => {
   await touch(page, 'pointerup', cx - 40, cy, 7);
   await expect(page.getByRole('button', { name: 'Reset zoom to 100%' })).toHaveText(/2\d\d%/);
 });
+
+test('hand tool stays active after a touch pan (sticky hand)', async ({ page }) => {
+  await page.getByRole('button', { name: 'Hand', exact: true }).first().tap();
+  await expect(page.locator('.bm-viewport')).toHaveAttribute('data-tool', 'hand');
+  const vp = (await page.locator('.bm-viewport').boundingBox())!;
+  const cx = vp.x + vp.width / 2;
+  const cy = vp.y + vp.height / 2;
+  await touch(page, 'pointerdown', cx, cy);
+  await touch(page, 'pointermove', cx + 60, cy + 40);
+  await touch(page, 'pointerup', cx + 60, cy + 40);
+  await expect(page.locator('.bm-viewport')).toHaveAttribute('data-tool', 'hand');
+});
+
+test('single tap on an already-selected node enters edit', async ({ page }) => {
+  await addRoot(page, 120, 200, 'TapEdit');
+  const r = await rect(page, 'TapEdit');
+  const x = r.x + r.width / 2;
+  const y = r.y + r.height / 2;
+  await page.touchscreen.tap(x, y);
+  await expect(node(page, 'TapEdit')).toHaveAttribute('aria-selected', 'true');
+  await page.touchscreen.tap(x, y);
+  await expect(page.getByRole('textbox', { name: 'Node text' })).toBeVisible();
+});

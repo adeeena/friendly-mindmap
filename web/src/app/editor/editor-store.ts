@@ -369,6 +369,7 @@ export class EditorStore {
     this.announce(t('announce.nodeCreated'));
     if (opts.edit !== false) this.beginEdit(id);
     else this.select([id]);
+    this.revealIfOffScreen(id);
     return id;
   }
 
@@ -381,6 +382,7 @@ export class EditorStore {
     this.announce(t('announce.childAdded', { parent: this.label(parentId) }));
     if (edit) this.beginEdit(id);
     else this.select([id]);
+    this.revealIfOffScreen(id);
     return id;
   }
 
@@ -397,6 +399,7 @@ export class EditorStore {
     );
     if (edit) this.beginEdit(id);
     else this.select([id]);
+    this.revealIfOffScreen(id);
     return id;
   }
 
@@ -756,12 +759,25 @@ export class EditorStore {
     this.camera.update((c) => centerOn(c, p, this.viewport()));
   }
 
+  /** Reveals the node only when it lies completely outside the viewport (no jump for on-screen edits). */
+  private revealIfOffScreen(id: NodeId): void {
+    const r = this.rects().get(id);
+    if (!r) return;
+    const cam = this.camera();
+    const vp = this.viewport();
+    const sx = r.x * cam.zoom + cam.x;
+    const sy = r.y * cam.zoom + cam.y;
+    const visible = sx < vp.w && sy < vp.h && sx + r.w * cam.zoom > 0 && sy + r.h * cam.zoom > 0;
+    if (!visible) this.revealNode(id);
+  }
+
   /** Pans just enough to bring a node into view. */
   revealNode(id: NodeId): void {
     const r = this.rects().get(id);
     if (!r) return;
     const cam = this.camera();
     const vp = this.viewport();
+    if (!vp.w || !vp.h) return; // no measurable viewport (e.g. tests): nothing to reveal into
     const pad = 48;
     const sx = r.x * cam.zoom + cam.x;
     const sy = r.y * cam.zoom + cam.y;

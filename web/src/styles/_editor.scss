@@ -549,6 +549,14 @@ textarea {
     background: color-mix(in srgb, var(--node-color) var(--tint-mix), var(--surface));
   }
 
+  // Root nodes anchor their tree: accent fill + semibold so they stand out.
+  &.root {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: var(--accent-text);
+    font-weight: 600;
+  }
+
   &.shape-rounded {
     border-radius: 12px;
   }
@@ -669,6 +677,11 @@ textarea {
 
 .bm-rich-bold {
   font-weight: 700;
+}
+
+.bm-rich-code {
+  font-family: ui-monospace, monospace;
+  font-size: 12px;
 }
 
 .bm-rich-italic {
@@ -1112,6 +1125,17 @@ textarea {
   background: var(--border);
 }
 
+// Sticky hand toggle: only surfaced on touch layouts, where panning is frequent.
+.bm-button.bm-hand-toggle {
+  display: none;
+}
+
+@media (pointer: coarse) {
+  .bm-button.bm-hand-toggle {
+    display: inline-flex;
+  }
+}
+
 .bm-zoom-label {
   min-width: 56px;
   font-variant-numeric: tabular-nums;
@@ -1189,6 +1213,17 @@ textarea {
 
   .ProseMirror {
     min-height: 120px;
+    // Long notes scroll inside the editor instead of pushing the panel off-screen.
+    max-height: 40vh;
+    overflow-y: auto;
+
+    pre {
+      padding: 8px 10px;
+      border-radius: 6px;
+      background: color-mix(in srgb, var(--text) 8%, var(--surface));
+      font-family: ui-monospace, monospace;
+      white-space: pre-wrap;
+    }
   }
 }
 
@@ -1290,6 +1325,22 @@ textarea {
 .bm-file-btn {
   margin-top: 8px;
   border: 1px dashed var(--border-strong);
+}
+
+.bm-attachments {
+  border-radius: 8px;
+  transition: background-color 120ms ease;
+}
+
+.bm-attachments.drop-active {
+  background: color-mix(in srgb, var(--accent) 12%, var(--surface));
+  outline: 2px dashed var(--accent);
+  outline-offset: -2px;
+}
+
+.bm-att-drop-hint {
+  margin: 2px 0 6px;
+  font-size: 12px;
 }
 
 .bm-preview {
@@ -1537,6 +1588,46 @@ textarea {
   margin: 0 0 6px;
   font-size: 13px;
   font-weight: 600;
+}
+
+.bm-set-emoji-fixed {
+  margin-bottom: 8px;
+  opacity: 0.85;
+}
+
+.bm-set-emoji-list {
+  list-style: none;
+  margin: 0 0 8px;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.bm-set-emoji-row {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px 4px;
+  border-radius: 6px;
+  cursor: grab;
+}
+
+.bm-set-emoji-row:hover {
+  background: color-mix(in srgb, var(--accent) 10%, var(--surface));
+}
+
+.bm-set-emoji-glyph {
+  font-size: 18px;
+  margin-inline-end: auto;
+}
+
+.bm-set-emoji-picker {
+  max-height: 260px;
+  margin-top: 8px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px;
 }
 
 .bm-choice {

@@ -1,5 +1,5 @@
 import { Page, expect, test } from '@playwright/test';
-import { MOD, addRoot, node, nodes, openApp, rect } from './helpers';
+import { MOD, addRoot, buildTree, node, nodes, openApp, rect } from './helpers';
 
 test.beforeEach(async ({ page }) => openApp(page));
 
@@ -313,6 +313,36 @@ test.describe('Boards and compact controls', () => {
     await expect(dialog.getByRole('button', { name: /^Untitled board/ })).toBeVisible();
   });
 
+  test('empty name creates a timestamped board; duplicate names are rejected on create and rename', async ({ page }) => {
+    await page.getByRole('button', { name: /^Open boards\./ }).click();
+    let dialog = page.getByRole('dialog', { name: 'Boards' });
+    // Empty submit -> "Board YYYY-MM-DD HH:mm"
+    await dialog.getByRole('textbox', { name: 'New board name' }).press('Enter');
+    await expect(dialog).toHaveCount(0);
+    await page.getByRole('button', { name: /^Open boards\./ }).click();
+    dialog = page.getByRole('dialog', { name: 'Boards' });
+    await expect(dialog.locator('.bm-board-title').first()).toHaveText(/^Board \d{4}-\d{2}-\d{2} \d{2}:\d{2}$/);
+    // Duplicate of "Untitled board" (the first board) is rejected with an inline error
+    await dialog.getByRole('textbox', { name: 'New board name' }).fill('Untitled board');
+    await dialog.getByRole('button', { name: 'Create board', exact: true }).click();
+    await expect(dialog.getByRole('alert')).toContainText('already exists');
+    await expect(dialog.locator('.bm-bd-item')).toHaveCount(2);
+    // Case-sensitive: "untitled board" is allowed
+    await dialog.getByRole('textbox', { name: 'New board name' }).fill('untitled board');
+    await dialog.getByRole('button', { name: 'Create board', exact: true }).click();
+    await expect(dialog).toHaveCount(0);
+    // Rename to an existing name is rejected
+    await page.getByRole('button', { name: /^Open boards\./ }).click();
+    dialog = page.getByRole('dialog', { name: 'Boards' });
+    await dialog.getByRole('button', { name: 'Rename Untitled board', exact: true }).click();
+    const field = dialog.getByRole('textbox', { name: 'Board name', exact: true });
+    await field.fill('untitled board');
+    await field.press('Enter');
+    await expect(dialog.getByRole('alert')).toContainText('already exists');
+    await dialog.getByRole('button', { name: 'Cancel', exact: true }).click();
+    await expect(dialog.getByRole('button', { name: /^Untitled board/ })).toBeVisible();
+  });
+
 });
 
 test.describe('settings', () => {
@@ -325,7 +355,7 @@ test.describe('settings', () => {
 
   test('has Appearance and Language tabs, the version, and a Made by link to adena.dev', async ({ page }) => {
     const dialog = await openSettings(page);
-    await expect(dialog.getByRole('tab')).toHaveText(['Appearance', 'Language']);
+    await expect(dialog.getByRole('tab')).toHaveText(['Appearance', 'Language', 'Emojis']);
     await expect(dialog.getByRole('heading', { level: 2 })).toHaveText('Appearance');
     await expect(dialog.getByText(/^Version \d+\.\d+\.\d+/)).toBeVisible();
     const footer = dialog.locator('.bm-set-footer');
@@ -379,7 +409,6 @@ test.describe('settings', () => {
     await expect(page.locator('html')).toHaveAttribute('lang', 'fr');
     await dialog.getByRole('button', { name: 'Fermer' }).click();
     await expect(page.getByRole('button', { name: 'Annuler', exact: true })).toBeVisible();
-    await expect(page.getByRole('button', { name: 'Renommer le tableau' })).toBeVisible();
     await expect(page.getByRole('button', { name: /Tableaux\. Tableau actuel/ })).toBeVisible();
 
     await page.reload();
@@ -419,5 +448,91 @@ test.describe('settings', () => {
     await expect(page.getByRole('menu', { name: 'Style de ligne' })).toBeVisible();
     await page.keyboard.press('Escape');
     await expect(nodes(page)).toHaveCount(2);
+  });
+});
+
+test.describe('emoji search and the Emojis settings tab', () => {
+  test('the picker filters emojis by keyword', async ({ page, isMobile }) => {
+    test.skip(isMobile, 'mouse click');
+    await addRoot(page, 200, 220, 'Task');
+    await page.getByRole('toolbar', { name: 'Quick emoji' }).getByRole('button', { name: 'More emoji…' }).click();
+    const picker = page.getByRole('dialog', { name: 'Emoji picker' });
+    const input = picker.getByLabel('Type or paste an emoji');
+    await input.fill('mouse');
+    await expect(picker.getByRole('button', { name: '🐭', exact: true })).toBeVisible();
+    await expect(picker.getByRole('button', { name: '🎉', exact: true })).toHaveCount(0);
+    await input.fill('bag');
+    await expect(picker.getByRole('button', { name: '🛍️', exact: true })).toBeVisible();
+    await input.fill('zzzzqqqq');
+    await expect(picker.getByText('No matching emoji.')).toBeVisible();
+  });
+
+  test('the Emojis tab adds, reorders and removes custom quick emojis', async ({ page }) => {
+    await page.getByRole('button', { name: 'Settings', exact: true }).click();
+    const dialog = page.locator('bm-settings-dialog');
+    await expect(dialog).toBeVisible();
+    await dialog.getByRole('tab', { name: 'Emojis' }).click();
+    await expect(dialog.locator('.bm-set-emoji-row')).toHaveCount(0);
+    const search = dialog.locator('#bm-set-emoji-search');
+    await search.fill('mouse');
+    await dialog.getByRole('button', { name: 'Add to quick bar 🐭' }).click();
+    await search.fill('bag');
+    await dialog.getByRole('button', { name: 'Add to quick bar 🛍️' }).click();
+    await expect(dialog.locator('.bm-set-emoji-row .bm-set-emoji-glyph')).toHaveText(['🐭', '🛍️']);
+    await dialog.locator('.bm-set-emoji-row').first().getByRole('button', { name: 'Move down' }).click();
+    await expect(dialog.locator('.bm-set-emoji-row .bm-set-emoji-glyph')).toHaveText(['🛍️', '🐭']);
+    await dialog.locator('.bm-set-emoji-row').first().getByRole('button', { name: 'Remove from quick bar' }).click();
+    await expect(dialog.locator('.bm-set-emoji-row .bm-set-emoji-glyph')).toHaveText(['🐭']);
+    await dialog.getByRole('button', { name: 'Close', exact: true }).click();
+    await addRoot(page, 200, 220, 'EmojiNode');
+    await node(page, 'EmojiNode').click();
+    const bar = page.getByRole('toolbar', { name: 'Quick emoji' });
+    await expect(bar.locator('.bm-emoji-btn').last()).toHaveText('🐭');
+  });
+});
+
+test.describe('send root subtree to another board', () => {
+  test('root context menu offers Send to board; child menu does not; the move relocates the whole subtree', async ({ page }) => {
+    // Create the target board first, then switch back and build the tree.
+    await page.getByRole('button', { name: /^Open boards\./ }).click();
+    let dialog = page.getByRole('dialog', { name: 'Boards' });
+    await dialog.getByRole('textbox', { name: 'New board name' }).fill('Archive');
+    await dialog.getByRole('button', { name: 'Create board', exact: true }).click();
+    await expect(dialog).toHaveCount(0);
+    await page.getByRole('button', { name: /^Open boards\./ }).click();
+    dialog = page.getByRole('dialog', { name: 'Boards' });
+    await dialog.getByRole('button', { name: /^Untitled board/ }).click();
+    await expect(dialog).toHaveCount(0);
+
+    await buildTree(page);
+    // Child node menu has no Send to board item.
+    const ra = await rect(page, 'A');
+    await page.mouse.click(ra.x + ra.width / 2, ra.y + ra.height / 2, { button: 'right' });
+    const childMenu = page.getByRole('menu', { name: 'Node actions' });
+    await expect(childMenu.getByRole('menuitem', { name: 'Send to board…' })).toHaveCount(0);
+    await page.keyboard.press('Escape');
+
+    const r = await rect(page, 'Root');
+    await page.mouse.click(r.x + r.width / 2, r.y + r.height / 2, { button: 'right' });
+    const menu = page.getByRole('menu', { name: 'Node actions' });
+    await menu.getByRole('menuitem', { name: 'Send to board…' }).click();
+
+    dialog = page.getByRole('dialog', { name: 'Boards' });
+    await dialog.getByRole('button', { name: /^Archive/ }).click();
+    const confirm = page.getByRole('alertdialog');
+    await expect(confirm).toContainText('Root');
+    await expect(confirm).toContainText('Archive');
+    await confirm.getByRole('button', { name: 'Move' }).click();
+    await expect(dialog).toHaveCount(0);
+    await expect(nodes(page)).toHaveCount(0);
+
+    await page.getByRole('button', { name: /^Open boards\./ }).click();
+    dialog = page.getByRole('dialog', { name: 'Boards' });
+    await dialog.getByRole('button', { name: /^Archive/ }).click();
+    await expect(dialog).toHaveCount(0);
+    await expect(node(page, 'Root')).toBeVisible();
+    await expect(node(page, 'A')).toBeVisible();
+    await expect(node(page, 'A1')).toBeVisible();
+    await expect(node(page, 'B')).toBeVisible();
   });
 });

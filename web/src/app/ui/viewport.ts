@@ -222,11 +222,24 @@ export class Viewport {
       this.controller.pointerMove(this.info(this.pendingMove));
       this.pendingMove = null;
     }
-    const wasPointing = this.controller.state.kind === 'pointing';
+    const pointing = this.controller.state.kind === 'pointing' ? this.controller.state : null;
     const info = this.info(e, true);
     this.controller.pointerUp(info);
     this.capture(e.pointerId, false);
-    if (wasPointing && info.nodeId) this.detectDoubleTap(info.nodeId);
+    if (pointing && info.nodeId) {
+      // Single tap on an already-selected node enters edit; double-tap still covers unselected nodes.
+      if (
+        e.pointerType === 'touch' &&
+        pointing.wasSelected &&
+        this.store.tool() === 'pointer' &&
+        this.store.editingId() !== info.nodeId
+      ) {
+        this.lastTap = null;
+        this.store.beginEdit(info.nodeId);
+      } else {
+        this.detectDoubleTap(info.nodeId);
+      }
+    }
   }
 
   protected onPointerCancel(e: PointerEvent): void {

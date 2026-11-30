@@ -56,6 +56,28 @@ describe('layoutTree', () => {
     assertNoOverlap(rects(pos, sizeOf));
   });
 
+  it('horizontal: root is the leftmost node and vertically centered on its children block', () => {
+    const { doc, root, kids } = tree(3);
+    const sizes: Record<string, Size> = { [kids[0]]: { w: 100, h: 90 }, [kids[2]]: { w: 100, h: 10 } };
+    const sizeOf = (id: NodeId) => sizes[id] ?? { w: 100, h: 30 };
+    const pos = layoutTree(doc, root, sizeOf, 'horizontal', { x: 50, y: 400 });
+    for (const k of kids) expect(pos.get(k)!.x).toBeGreaterThan(50 + 100);
+    const blockTop = Math.min(...kids.map((k) => pos.get(k)!.y));
+    const blockBottom = Math.max(...kids.map((k) => pos.get(k)!.y + sizeOf(k).h));
+    expect(pos.get(root)!.y + 15).toBeCloseTo((blockTop + blockBottom) / 2, 0);
+  });
+
+  it('vertical: root is the topmost node and horizontally centered on its children block', () => {
+    const { doc, root, kids } = tree(3);
+    const sizes: Record<string, Size> = { [kids[0]]: { w: 140, h: 30 }, [kids[2]]: { w: 60, h: 30 } };
+    const sizeOf = (id: NodeId) => sizes[id] ?? { w: 100, h: 30 };
+    const pos = layoutTree(doc, root, sizeOf, 'vertical', { x: 50, y: 400 });
+    for (const k of kids) expect(pos.get(k)!.y).toBeGreaterThan(400 + 30);
+    const blockLeft = Math.min(...kids.map((k) => pos.get(k)!.x));
+    const blockRight = Math.max(...kids.map((k) => pos.get(k)!.x + sizeOf(k).w));
+    expect(pos.get(root)!.x + 50).toBeCloseTo((blockLeft + blockRight) / 2, 0);
+  });
+
   it('balanced: 4 children split 2 right / 2 left', () => {
     const { doc, root, kids } = tree(4);
     const sizeOf = () => ({ w: 100, h: 30 });

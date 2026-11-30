@@ -7,8 +7,9 @@ import { SettingsService, Theme, isTheme } from '../settings.service';
 import { confirmDialog } from './board-dialogs';
 import { Toaster } from './editor-actions';
 import { Icon } from './icon';
+import { MAX_CUSTOM_EMOJIS, QUICK_EMOJIS, QuickEmojis, filterEmojis } from './quick-emojis';
 
-type SettingsTab = 'appearance' | 'language' | 'cloud';
+type SettingsTab = 'appearance' | 'language' | 'cloud' | 'emojis';
 
 interface CachedRow {
   id: string;
@@ -77,6 +78,68 @@ interface CachedRow {
               </label>
             }
           }
+          @case ('emojis') {
+            <h3 class="bm-set-title">{{ t('settings.emojis') }}</h3>
+            <p class="bm-muted">{{ t('settings.emojisHint') }}</p>
+            <div class="bm-emoji-grid bm-set-emoji-fixed" [attr.aria-label]="t('emoji.quick')">
+              @for (e of fixed; track e) {
+                <span class="bm-button bm-emoji-btn" aria-hidden="true">{{ e }}</span>
+              }
+            </div>
+            <ul class="bm-set-emoji-list" [attr.aria-label]="t('settings.emojis')">
+              @for (e of quick.custom(); track e; let i = $index) {
+                <li
+                  class="bm-set-emoji-row"
+                  draggable="true"
+                  (dragstart)="onDragStart($event, i)"
+                  (dragover)="$event.preventDefault()"
+                  (drop)="onDrop($event, i)"
+                >
+                  <span class="bm-emoji-btn bm-set-emoji-glyph" aria-hidden="true">{{ e }}</span>
+                  <button type="button" class="bm-button" [attr.aria-label]="t('common.moveUp')" [attr.title]="t('common.moveUp')" (click)="move(i, -1)">
+                    <bm-icon name="chevron" [style.transform]="'rotate(-90deg)'" />
+                  </button>
+                  <button type="button" class="bm-button" [attr.aria-label]="t('common.moveDown')" [attr.title]="t('common.moveDown')" (click)="move(i, 1)">
+                    <bm-icon name="chevron" [style.transform]="'rotate(90deg)'" />
+                  </button>
+                  <button type="button" class="bm-button" [attr.aria-label]="t('emoji.remove')" [attr.title]="t('emoji.remove')" (click)="removeAt(i)">
+                    <bm-icon name="close" />
+                  </button>
+                </li>
+              } @empty {
+                <li class="bm-muted">{{ t('emoji.noneCustom') }}</li>
+              }
+            </ul>
+            @if (atLimit()) {
+              <p class="bm-muted" role="status">{{ t('emoji.limit') }}</p>
+            }
+            <div class="bm-row">
+              <label class="visually-hidden" for="bm-set-emoji-search">{{ t('emoji.search') }}</label>
+              <input id="bm-set-emoji-search" #emojiSearch type="text" autocomplete="off" [attr.placeholder]="t('emoji.search')" (input)="emojiQuery.set(emojiSearch.value)" />
+            </div>
+            <div class="bm-emoji-scroll bm-set-emoji-picker">
+              @for (cat of emojiFiltered(); track cat.id) {
+                <section>
+                  <h4 class="bm-emoji-cat">{{ categoryName(cat.id) }}</h4>
+                  <div class="bm-emoji-grid">
+                    @for (e of cat.emojis; track e) {
+                      <button
+                        type="button"
+                        class="bm-button bm-emoji-btn"
+                        [disabled]="atLimit() && !quick.custom().includes(e)"
+                        [attr.aria-label]="t('emoji.add') + ' ' + e"
+                        (click)="addEmoji(e)"
+                      >
+                        {{ e }}
+                      </button>
+                    }
+                  </div>
+                </section>
+              } @empty {
+                <p class="bm-muted" role="status">{{ t('emoji.noResults') }}</p>
+              }
+            </div>
+          }
           @case ('cloud') {
             <p class="bm-muted">{{ t('cloudData.intro') }}</p>
             <ul class="bm-cache-list" [attr.aria-label]="t('cloudData.list')">
@@ -119,6 +182,7 @@ export class SettingsDialog {
   protected readonly tabs = computed<{ id: SettingsTab; label: MessageKey; icon: string }[]>(() => [
     { id: 'appearance', label: 'settings.appearance', icon: 'appearance' },
     { id: 'language', label: 'settings.language', icon: 'language' },
+    { id: 'emojis', label: 'settings.emojis', icon: 'emoji' },
     ...(this.rows().length ? [{ id: 'cloud' as const, label: 'settings.cloudData' as const, icon: 'boards' }] : []),
   ]);
   protected readonly tab = signal<SettingsTab>('appearance');
@@ -126,7 +190,13 @@ export class SettingsDialog {
   private readonly workspace = inject(WorkspaceSession);
   private readonly dialog = inject(Dialog);
   private readonly toaster = inject(Toaster);
+  protected readonly quick = inject(QuickEmojis);
+  protected readonly fixed = QUICK_EMOJIS;
+  protected readonly emojiQuery = signal('');
+  protected readonly emojiFiltered = computed(() => filterEmojis(this.emojiQuery()));
+  protected readonly atLimit = computed(() => this.quick.custom().length >= MAX_CUSTOM_EMOJIS);
   protected readonly rows = signal<CachedRow[]>([]);
+  private dragIndex: number | null = null;
 
   constructor() {
     void this.refresh();
@@ -159,6 +229,46 @@ export class SettingsDialog {
   protected onTheme(e: Event): void {
     const value = (e.target as HTMLSelectElement).value;
     if (isTheme(value)) this.settings.setTheme(value);
+  }
+
+  protected categoryName(id: string): string {
+    return t(`emoji.${id}` as MessageKey);
+  }
+
+  protected addEmoji(e: string): void {
+    if (this.atLimit() && !this.quick.custom().includes(e)) return;
+    this.quick.remember(e);
+  }
+
+  protected removeAt(i: number): void {
+    const list = [...this.quick.custom()];
+    list.splice(i, 1);
+    this.quick.setCustom(list);
+  }
+
+  protected move(i: number, delta: number): void {
+    const j = i + delta;
+    const list = [...this.quick.custom()];
+    if (j < 0 || j >= list.length) return;
+    [list[i], list[j]] = [list[j], list[i]];
+    this.quick.setCustom(list);
+  }
+
+  protected onDragStart(e: DragEvent, i: number): void {
+    this.dragIndex = i;
+    e.dataTransfer?.setData('text/plain', String(i));
+    if (e.dataTransfer) e.dataTransfer.effectAllowed = 'move';
+  }
+
+  protected onDrop(e: DragEvent, i: number): void {
+    e.preventDefault();
+    const from = this.dragIndex ?? Number(e.dataTransfer?.getData('text/plain'));
+    this.dragIndex = null;
+    if (!Number.isInteger(from) || from === i) return;
+    const list = [...this.quick.custom()];
+    const [moved] = list.splice(from, 1);
+    list.splice(i, 0, moved);
+    this.quick.setCustom(list);
   }
 
   protected onTabKey(e: KeyboardEvent): void {

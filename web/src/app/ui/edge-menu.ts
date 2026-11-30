@@ -14,7 +14,7 @@ import { ColorPalette } from './color-palette';
     class: 'bm-menu bm-panel bm-context-menu bm-edge-menu',
     role: 'menu',
     '[attr.aria-label]': 't("edge.menu")',
-    '[style.left.px]': 'pos().x',
+    '[style.left.px]': 'left() ?? pos().x',
     '[style.top.px]': 'top() ?? pos().y',
   },
   template: `
@@ -56,6 +56,8 @@ export class EdgeMenu {
   protected readonly widths = EDGE_WIDTHS;
   /** Set when the menu would run past the bottom of the canvas. */
   protected readonly top = signal<number | null>(null);
+  /** Set when the menu would run past the right edge of the canvas. */
+  protected readonly left = signal<number | null>(null);
 
   protected patternLabel(p: EdgePattern): string {
     return t(`edge.${p}` as MessageKey);
@@ -76,6 +78,8 @@ export class EdgeMenu {
       const parent = el.offsetParent as HTMLElement | null;
       const over = parent ? el.offsetTop + el.offsetHeight - parent.clientHeight : 0;
       if (over > 0) this.top.set(Math.max(4, el.offsetTop - over - 4));
+      const overX = parent ? el.offsetLeft + el.offsetWidth - parent.clientWidth : 0;
+      if (overX > 0) this.left.set(Math.max(4, el.offsetLeft - overX - 4));
     });
   }
 

@@ -154,3 +154,57 @@ test('toolbar fits a 375px wide screen without horizontal scroll', async ({ page
     await expect(btn).toBeVisible();
   }
 });
+
+test('H toggles between Hand and Pointer', async ({ page }) => {
+  const hand = page.getByRole('button', { name: 'Hand', exact: true }).first();
+  await expect(hand).toHaveAttribute('aria-pressed', 'false');
+  await page.keyboard.press('h');
+  await expect(hand).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.locator('.bm-viewport')).toHaveAttribute('data-tool', 'hand');
+  await page.keyboard.press('h');
+  await expect(hand).toHaveAttribute('aria-pressed', 'false');
+  await expect(page.locator('.bm-viewport')).toHaveAttribute('data-tool', 'pointer');
+});
+
+test('node context menu is clamped inside the viewport near the corner', async ({ page, isMobile }) => {
+  test.skip(isMobile, 'right-click is desktop-only');
+  const vp = (await page.locator('.bm-viewport').boundingBox())!;
+  // Near the bottom-right corner but clear of the minimap/zoom panel so the click lands on the canvas.
+  await addRoot(page, vp.width - 60, vp.height - 200, 'Corner');
+  const r = await rect(page, 'Corner');
+  await page.mouse.click(r.x + r.width / 2, r.y + r.height / 2, { button: 'right' });
+  const menu = page.getByRole('menu', { name: 'Node actions' });
+  await expect(menu).toBeVisible();
+  const m = (await menu.boundingBox())!;
+  expect(m.x).toBeGreaterThanOrEqual(vp.x);
+  expect(m.y).toBeGreaterThanOrEqual(vp.y);
+  expect(m.x + m.width).toBeLessThanOrEqual(vp.x + vp.width + 1);
+  expect(m.y + m.height).toBeLessThanOrEqual(vp.y + vp.height + 1);
+});
+
+test('adding a child off-screen pans the view minimally without zooming', async ({ page }) => {
+  const vp = (await page.locator('.bm-viewport').boundingBox())!;
+  await addRoot(page, vp.width - 70, 200, 'Root');
+  const zoomBefore = (await page.locator('.bm-zoom-label').textContent())!.trim();
+  await page.keyboard.press('Tab');
+  await page.keyboard.type('Child');
+  await page.keyboard.press('Escape');
+  await expect(node(page, 'Child')).toBeVisible();
+  const child = await rect(page, 'Child');
+  const zoomAfter = (await page.locator('.bm-zoom-label').textContent())!.trim();
+  expect(zoomAfter).toBe(zoomBefore);
+  expect(child.x).toBeGreaterThanOrEqual(vp.x - 1);
+  expect(child.x + child.width).toBeLessThanOrEqual(vp.x + vp.width + 1);
+});
+
+test('root node is visually distinguished and horizontal layout keeps all children to its right', async ({ page }) => {
+  await buildTree(page);
+  const root = node(page, 'Root');
+  await expect(root).toHaveClass(/\broot\b/);
+  await expect(node(page, 'A')).not.toHaveClass(/\broot\b/);
+  const r = await rect(page, 'Root');
+  for (const label of ['A', 'A1', 'B']) {
+    const c = await rect(page, label);
+    expect(c.x).toBeGreaterThan(r.x + r.width);
+  }
+});

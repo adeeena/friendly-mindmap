@@ -229,10 +229,10 @@ describe('UI components', () => {
       return { fixture, root: fixture.nativeElement as HTMLElement };
     };
 
-    it('has Appearance and Language tabs only, with the version in the side pane', async () => {
+    it('has Appearance, Language and Emojis tabs, with the version in the side pane', async () => {
       const { root } = await open();
       const tabs = [...root.querySelectorAll<HTMLButtonElement>('[role="tab"]')];
-      expect(tabs.map((b) => b.textContent?.trim())).toEqual(['Appearance', 'Language']);
+      expect(tabs.map((b) => b.textContent?.trim())).toEqual(['Appearance', 'Language', 'Emojis']);
       expect(tabs[0].getAttribute('aria-selected')).toBe('true');
       expect(root.querySelector('h2')?.textContent).toContain('Appearance');
       expect(root.querySelector('.bm-set-version')?.textContent).toContain(`Version ${APP_INFO.version}`);

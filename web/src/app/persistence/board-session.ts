@@ -4,12 +4,15 @@ import {
   AttachmentMeta,
   BoardDoc,
   BoardSummary,
+  MindNode,
+  NodeId,
   SCHEMA_VERSION,
   StoredBoard,
   cloneJson,
   createBoard,
   createId,
 } from '../core/model';
+import { addLink, copySubtrees, deleteSubtrees, insertChild } from '../core/commands';
 import { validateBoardDoc, validateCamera } from '../core/validate';
 import { EditorStore } from '../editor/editor-store';
 import { Msg, t } from '../i18n';
@@ -32,6 +35,16 @@ interface BroadcastMessage {
   boardId: string;
   revision: number;
   tab: string;
+}
+
+/** Result of create/rename: on success the resolved name (and id for create), on duplicate the wanted name. */
+export type BoardNameResult = { ok: true; name: string; id?: string } | { ok: false; reason: 'duplicate'; name: string };
+
+/** Default name for a board created or renamed to an empty name: "Board 2026-11-10 15:04" in local time. */
+export function defaultBoardName(now = Date.now()): string {
+  const d = new Date(now);
+  const p = (n: number) => String(n).padStart(2, '0');
+  return `Board ${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
 }
 
 /** Owns the open board: autoload, autosave, boards list, multi-tab sync. */
@@ -372,17 +385,19 @@ export class BoardSession {
     return true;
   }
 
-  async create(name: string, doc?: BoardDoc): Promise<string> {
+  async create(name: string, doc?: BoardDoc): Promise<BoardNameResult> {
+    const clean = name.trim().slice(0, 200) || defaultBoardName();
+    if (this.boards().some((b) => b.name === clean)) return { ok: false, reason: 'duplicate', name: clean };
     await this.flush();
     const generation = this.generation;
     const repository = this.repo;
-    const board = doc ?? createBoard(name);
+    const board = doc ?? createBoard(clean);
     const camera = { x: (this.store.viewport().w / 2) | 0, y: (this.store.viewport().h / 3) | 0, zoom: 1 };
     await repository.save({ id: board.id, name: board.name, schemaVersion: SCHEMA_VERSION, updatedAt: Date.now(), doc: board, camera }, null);
     if (generation !== this.generation) throw new Error('Workspace changed during board creation');
     await this.refreshList();
     await this.open(board.id);
-    return board.id;
+    return { ok: true, name: clean, id: board.id };
   }
 
   /**
@@ -436,22 +451,24 @@ export class BoardSession {
     return { id: doc.id, dropped };
   }
 
-  async rename(id: string, name: string): Promise<void> {
+  async rename(id: string, name: string): Promise<BoardNameResult> {
     const repository = this.repo;
     const generation = this.generation;
-    const clean = name.trim().slice(0, 200) || t('board.untitled');
+    const clean = name.trim().slice(0, 200) || defaultBoardName();
+    if (this.boards().some((b) => b.id !== id && b.name === clean)) return { ok: false, reason: 'duplicate', name: clean };
     if (id === this.store.doc().id) {
       this.store.renameBoard(clean);
       await this.flush();
-      return;
+      return { ok: true, name: clean };
     }
     const rec = await repository.load(id);
-    if (generation !== this.generation) return;
-    if (!rec) return;
+    if (generation !== this.generation) return { ok: true, name: clean };
+    if (!rec) return { ok: true, name: clean };
     const doc = { ...(rec.doc as BoardDoc), name: clean };
     await repository.save({ ...rec, name: clean, doc, updatedAt: Date.now() }, rec.revision);
-    if (generation !== this.generation) return;
+    if (generation !== this.generation) return { ok: true, name: clean };
     await this.refreshList();
+    return { ok: true, name: clean };
   }
 
   async duplicate(id: string): Promise<string | null> {
@@ -470,6 +487,71 @@ export class BoardSession {
     if (generation !== this.generation) return null;
     await this.refreshList();
     return copy.id;
+  }
+
+  /**
+   * Moves a root node and its whole subtree to another board: nodes, internal links and attachment
+   * bytes get fresh identities on the target board; the subtree (and dangling links) leaves the
+   * source board. Throws AttachmentPolicyError when the files exceed the workspace attachment policy.
+   */
+  async moveSubtreeToBoard(rootId: NodeId, targetBoardId: string): Promise<{ moved: number } | null> {
+    await this.flush();
+    const repository = this.repo;
+    const source = this.store.doc();
+    const srcNode = source.nodes[rootId];
+    if (!srcNode || srcNode.parentId) return null;
+    const targetRec = await repository.load(targetBoardId);
+    if (!targetRec) return null;
+    const target = migrateBoard(targetRec);
+    const payload = copySubtrees(source, [rootId]);
+    const movedSizes = payload.nodes.flatMap((n) => n.attachments?.map((a) => a.size) ?? []);
+    const violation = attachmentPolicyViolation(repository.attachmentRole, movedSizes);
+    if (violation) throw new AttachmentPolicyError(violation);
+
+    // Fresh identities for everything that lands on the target board.
+    const nodeMap = new Map<NodeId, NodeId>();
+    for (const n of payload.nodes) nodeMap.set(n.id, createId());
+    const attOldId = new Map<string, string>(); // new attachment id -> source attachment id
+    const targetDoc = cloneJson(target.doc) as BoardDoc;
+    const writes: { meta: AttachmentMeta; blob: Blob; nodeId: NodeId; attachments: AttachmentMeta[] }[] = [];
+    for (const n of payload.nodes) {
+      const copy: MindNode = { ...cloneJson(n), id: nodeMap.get(n.id)!, parentId: n.parentId ? nodeMap.get(n.parentId)! : null };
+      if (copy.attachments) {
+        copy.attachments = copy.attachments.map((a) => {
+          const meta: AttachmentMeta = { ...a, id: createId() };
+          attOldId.set(meta.id, a.id);
+          return meta;
+        });
+      }
+      if (copy.items) copy.items = copy.items.map((i) => ({ ...i, id: createId() }));
+      targetDoc.nodes[copy.id] = copy;
+      insertChild(targetDoc, copy.parentId, copy.id);
+      for (const a of copy.attachments ?? []) {
+        const blob = await repository.getAttachment(source.id, attOldId.get(a.id)!);
+        if (blob) writes.push({ meta: a, blob, nodeId: copy.id, attachments: copy.attachments ?? [] });
+      }
+    }
+    for (const l of payload.links) addLink(targetDoc, nodeMap.get(l.from)!, nodeMap.get(l.to)!);
+    for (const w of writes) {
+      const context = { nodeId: w.nodeId, attachments: w.attachments };
+      if (repository.copyAttachment) {
+        await repository.copyAttachment(source.id, attOldId.get(w.meta.id)!, targetBoardId, w.meta, context);
+      } else {
+        assertAttachmentWrite(repository.attachmentRole, w.meta, w.blob, context);
+        await repository.putAttachment(targetBoardId, w.meta, w.blob, context);
+      }
+    }
+    await repository.save(
+      { id: targetRec.id, name: targetRec.name, schemaVersion: SCHEMA_VERSION, updatedAt: Date.now(), doc: targetDoc, camera: target.camera },
+      targetRec.revision,
+    );
+    // Remove the subtree (and links pointing into it) from the source board.
+    this.store.mutate((d) => {
+      deleteSubtrees(d, [rootId]);
+    }, { label: 'Send to board' });
+    await this.refreshList();
+    await this.flush();
+    return { moved: payload.nodes.length };
   }
 
   private async persistCopy(doc: BoardDoc, camera: unknown, name: string, repository: BoardRepository): Promise<BoardDoc> {

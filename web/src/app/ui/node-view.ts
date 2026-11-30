@@ -75,6 +75,7 @@ function replayEditorKey(editor: Editor, token: string): void {
     '[attr.tabindex]': 'tabbable() ? 0 : -1',
     '[class]': '"shape-" + style().shape',
     '[class.selected]': 'selected()',
+    '[class.root]': 'isRoot()',
     '[class.editing]': 'editing()',
     '[class.dimmed]': 'dimmed()',
     '[class.drop-target]': 'dropTarget()',
@@ -206,6 +207,7 @@ export class NodeView {
     return r ? `translate(${r.x}px, ${r.y}px)` : null;
   });
   protected readonly selected = computed(() => this.store.selection().has(this.nodeId()));
+  protected readonly isRoot = computed(() => !this.node()?.parentId);
   protected readonly editing = computed(() => this.store.editingId() === this.nodeId());
   protected readonly siblings = computed(() => childrenOf(this.store.doc(), this.node()?.parentId ?? null));
   protected readonly hasChildren = computed(() => childrenOf(this.store.doc(), this.nodeId()).length > 0);
