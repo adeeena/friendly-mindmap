@@ -107,3 +107,35 @@ test('copy, paste and duplicate subtrees', async ({ page, context }) => {
   await page.keyboard.press(`${MOD}+z`);
   await expect(page.getByRole('treeitem', { name: 'A1', exact: true })).toHaveCount(1);
 });
+
+test('code block in node text survives reload and exports as fenced markdown', async ({ page, isMobile }) => {
+  test.skip(isMobile, 'keyboard shortcut is desktop-only');
+  await addRoot(page, 200, 200, 'Code');
+  await page.keyboard.press('Enter');
+  await page.keyboard.press(`${MOD}+a`);
+  await page.keyboard.type('const x = 1;');
+  await page.keyboard.press(`${MOD}+Alt+c`);
+  await page.keyboard.press('Escape');
+  await expect(node(page, /const x = 1;/).locator('pre')).toHaveCount(1);
+  await page.reload();
+  await expect(node(page, /const x = 1;/).locator('pre')).toHaveCount(1);
+});
+
+test('notes panel supports a code block via the toolbar and scrolls long notes', async ({ page, isMobile }) => {
+  test.skip(isMobile, 'the Notes button is unreachable at phone width');
+  await addRoot(page, 200, 200, 'NotesCode');
+  await page.getByRole('toolbar', { name: 'Selection' }).getByRole('button', { name: 'Notes and attachments' }).click();
+  const panel = page.getByRole('complementary', { name: /Notes/ });
+  await expect(panel).toBeVisible();
+  const editor = panel.getByRole('textbox', { name: 'Note' });
+  await editor.click();
+  await panel.getByRole('button', { name: 'Code block' }).click();
+  await page.keyboard.type('let y = 2;');
+  await expect(editor.locator('pre')).toHaveCount(1);
+  // A very long note must scroll inside the editor, not push the attachments off-screen.
+  await page.keyboard.type('\n' + 'line\n'.repeat(60));
+  const prose = panel.locator('.bm-note-editor .ProseMirror');
+  const overflow = await prose.evaluate((el) => getComputedStyle(el).overflowY);
+  expect(overflow).toBe('auto');
+  await expect(panel.locator('.bm-attachments')).toBeVisible();
+});

@@ -67,7 +67,7 @@ function detachFromParent(doc: BoardDoc, id: NodeId): number {
   return idx;
 }
 
-function insertChild(doc: BoardDoc, parentId: NodeId | null, id: NodeId, index?: number): void {
+export function insertChild(doc: BoardDoc, parentId: NodeId | null, id: NodeId, index?: number): void {
   const key = keyOf(parentId);
   const list = (doc.children[key] ??= []);
   const i = index === undefined || index < 0 || index > list.length ? list.length : index;

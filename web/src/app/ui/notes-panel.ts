@@ -40,8 +40,18 @@ import { RichEditor } from './rich-editor';
           (blurred)="store.sealHistory()"
         />
       }
-      <section class="bm-attachments" aria-labelledby="bm-att-title">
+      <section
+        class="bm-attachments"
+        aria-labelledby="bm-att-title"
+        [class.drop-active]="dropActive()"
+        (dragover)="onDragOver($event)"
+        (dragleave)="dropActive.set(false)"
+        (drop)="onDrop($event)"
+      >
         <h3 id="bm-att-title">{{ t('notes.attachments') }}</h3>
+        @if (!store.readOnly()) {
+          <p class="bm-att-drop-hint bm-muted">{{ t('notes.dropHere') }}</p>
+        }
         @if (error()) {
           <p class="bm-error" role="alert">{{ error() }}</p>
         }
@@ -157,6 +167,7 @@ export class NotesPanel {
   protected readonly notice = signal<string | null>(null);
   protected readonly busy = signal<ReadonlySet<string>>(new Set());
   protected readonly processing = signal(false);
+  protected readonly dropActive = signal(false);
   protected readonly thumbs = signal<Record<string, string>>({});
   protected readonly transfers = this.workspace.transfers;
   private readonly availability = signal<{ cached: Set<string>; queued: Set<string> } | null>(null);
@@ -259,15 +270,37 @@ export class NotesPanel {
 
   protected async pick(e: Event): Promise<void> {
     const input = e.target as HTMLInputElement;
+    if (!input.files) return;
+    await this.attachFiles(Array.from(input.files));
+    input.value = '';
+  }
+
+  protected onDragOver(e: DragEvent): void {
+    if (this.store.readOnly() || !e.dataTransfer?.types.includes('Files')) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
+    this.dropActive.set(true);
+  }
+
+  protected async onDrop(e: DragEvent): Promise<void> {
+    this.dropActive.set(false);
+    const files = Array.from(e.dataTransfer?.files ?? []);
+    if (!files.length || this.store.readOnly()) return;
+    e.preventDefault();
+    e.stopPropagation();
+    await this.attachFiles(files);
+  }
+
+  private async attachFiles(files: File[]): Promise<void> {
     const n = this.node();
-    if (!n || !input.files) return;
+    if (!n) return;
     const errors: string[] = [];
-    for (const f of Array.from(input.files)) {
+    for (const f of files) {
       const r = await this.session.attach(n.id, f);
       if (!r.ok) errors.push(r.reason);
     }
     this.error.set(errors.length ? errors.join(' ') : null);
-    input.value = '';
   }
 
   private async blobUrl(a: AttachmentMeta): Promise<string | null> {

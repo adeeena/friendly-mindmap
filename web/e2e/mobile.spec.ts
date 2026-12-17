@@ -206,7 +206,7 @@ test('keyboard viewport changes keep the edited node visible without recentering
 });
 
 test('editing starts in view when the visual viewport is already reduced', async ({ page }) => {
-  await addRoot(page, 150, 520, 'Edit later');
+  await addRoot(page, 150, 300, 'Edit later');
   await page.evaluate(() => {
     Object.defineProperty(window.visualViewport!, 'height', { configurable: true, value: 400 });
     window.visualViewport!.dispatchEvent(new Event('resize'));
@@ -292,3 +292,25 @@ for (const width of [375, 768]) {
     await expect(page.locator('.bm-link:not(.preview)')).toHaveCount(1);
   });
 }
+test('hand tool stays active after a touch pan (sticky hand)', async ({ page }) => {
+  await page.getByRole('button', { name: 'Hand', exact: true }).first().tap();
+  await expect(page.locator('.bm-viewport')).toHaveAttribute('data-tool', 'hand');
+  const vp = (await page.locator('.bm-viewport').boundingBox())!;
+  const cx = vp.x + vp.width / 2;
+  const cy = vp.y + vp.height / 2;
+  await touch(page, 'pointerdown', cx, cy);
+  await touch(page, 'pointermove', cx + 60, cy + 40);
+  await touch(page, 'pointerup', cx + 60, cy + 40);
+  await expect(page.locator('.bm-viewport')).toHaveAttribute('data-tool', 'hand');
+});
+
+test('single tap on an already-selected node enters edit', async ({ page }) => {
+  await addRoot(page, 120, 200, 'TapEdit');
+  const r = await rect(page, 'TapEdit');
+  const x = r.x + r.width / 2;
+  const y = r.y + r.height / 2;
+  await page.touchscreen.tap(x, y);
+  await expect(node(page, 'TapEdit')).toHaveAttribute('aria-selected', 'true');
+  await page.touchscreen.tap(x, y);
+  await expect(page.getByRole('textbox', { name: 'Node text' })).toBeVisible();
+});

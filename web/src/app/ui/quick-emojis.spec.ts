@@ -1,5 +1,5 @@
 import { TestBed } from '@angular/core/testing';
-import { EMOJI_STORAGE_KEY, MAX_CUSTOM_EMOJIS, QUICK_EMOJIS, QuickEmojis, firstEmoji } from './quick-emojis';
+import { EMOJI_CATEGORIES, EMOJI_STORAGE_KEY, MAX_CUSTOM_EMOJIS, QUICK_EMOJIS, QuickEmojis, filterEmojis, firstEmoji } from './quick-emojis';
 import { EmojiBar } from './emoji-bar';
 import { EditorStore } from '../editor/editor-store';
 import { BOARD_REPOSITORY, MemoryBoardRepository } from '../persistence/board-repository';
@@ -169,5 +169,53 @@ describe('EmojiBar', () => {
     store.clearSelection();
     await fixture.whenStable();
     expect(store.emojiPicker()).toBe(false);
+  });
+});
+
+describe('emoji catalog and search', () => {
+  it('includes mouse face and shopping bag', () => {
+    const all = EMOJI_CATEGORIES.flatMap((c) => c.emojis);
+    expect(all).toContain('🐭');
+    expect(all).toContain('🛍️');
+  });
+
+  it('finds emojis by keyword', () => {
+    const mouse = filterEmojis('mouse');
+    expect(mouse.flatMap((c) => c.emojis)).toContain('🐭');
+    const bag = filterEmojis('bag');
+    expect(bag.flatMap((c) => c.emojis)).toContain('🛍️');
+    expect(filterEmojis('shopping').flatMap((c) => c.emojis)).toContain('🛍️');
+  });
+
+  it('returns all categories for an empty query and nothing for a nonsense query', () => {
+    expect(filterEmojis('').map((c) => c.id)).toEqual(EMOJI_CATEGORIES.map((c) => c.id));
+    expect(filterEmojis('zzzzqqqq')).toEqual([]);
+  });
+
+  it('still matches a literal emoji query', () => {
+    expect(filterEmojis('🐭').flatMap((c) => c.emojis)).toContain('🐭');
+  });
+});
+
+describe('QuickEmojis.setCustom', () => {
+  beforeEach(() => localStorage.clear());
+  afterEach(() => localStorage.clear());
+
+  const fresh = () => {
+    TestBed.resetTestingModule();
+    return TestBed.inject(QuickEmojis);
+  };
+
+  it('reorders, dedupes, validates and caps at 12, and persists', () => {
+    const q = fresh();
+    q.setCustom(['🐭', '🛍️', '🐭', 'nope', '🔥']);
+    expect(q.custom()).toEqual(['🐭', '🛍️', '🔥']);
+    expect(q.all().slice(QUICK_EMOJIS.length)).toEqual(['🐭', '🛍️', '🔥']);
+    expect(JSON.parse(localStorage.getItem(EMOJI_STORAGE_KEY)!)).toEqual(['🐭', '🛍️', '🔥']);
+    const many = Array.from({ length: 20 }, (_, i) => ['🍎', '🍌', '🍇', '🍓', '🍕', '🍔', '🍟', '🌮', '🍣', '🍰', '🍪', '☕', '🍺', '🍷', '🥗', '🥑', '🍞', '🧀', '🍫', '🥤'][i]);
+    q.setCustom(many);
+    expect(q.custom().length).toBe(MAX_CUSTOM_EMOJIS);
+    expect(q.custom()[0]).toBe('🍎');
+    expect(q.custom()[MAX_CUSTOM_EMOJIS - 1]).toBe('☕');
   });
 });

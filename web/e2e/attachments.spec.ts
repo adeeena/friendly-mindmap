@@ -124,3 +124,66 @@ test('only still raster images offer optimisation, and the preview opens from th
   await expect(panel.getByRole('button', { name: /^Optimise / })).toHaveCount(0);
   await expect(panel.getByRole('button', { name: /^Preview / })).toHaveCount(0);
 });
+
+test('dropping a file on the attachments section attaches it to the node', async ({ page }) => {
+  const panel = await openNotes(page, 'DropZone');
+  const section = panel.locator('.bm-attachments');
+  const dt = await page.evaluateHandle(() => {
+    const dt = new DataTransfer();
+    dt.items.add(new File(['hello'], 'note.txt', { type: 'text/plain' }));
+    return dt;
+  });
+  await section.dispatchEvent('dragover', { dataTransfer: dt });
+  await expect(section).toHaveClass(/drop-active/);
+  await section.dispatchEvent('drop', { dataTransfer: dt });
+  await expect(panel.locator('.bm-att-name')).toHaveText('note.txt');
+});
+
+test('pasting a clipboard file asks for confirmation and attaches to the selected node', async ({ page }) => {
+  await addRoot(page, 200, 200, 'PasteTarget');
+  await page.getByRole('treeitem', { name: 'PasteTarget', exact: true }).click();
+  await page.evaluate(() => {
+    const dt = new DataTransfer();
+    dt.items.add(new File(['data'], 'clip.txt', { type: 'text/plain' }));
+    document
+      .querySelector('bm-editor-shell')!
+      .dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
+  });
+  const dialog = page.getByRole('alertdialog');
+  await expect(dialog).toBeVisible();
+  await expect(dialog).toContainText('clip.txt');
+  await expect(dialog).toContainText('PasteTarget');
+  await dialog.getByRole('button', { name: 'Attach' }).click();
+  await expect(page.locator('.bm-toast').filter({ hasText: 'clip.txt' })).toBeVisible();
+});
+
+test('cancelling the paste confirmation attaches nothing', async ({ page }) => {
+  await addRoot(page, 200, 200, 'PasteCancel');
+  await page.getByRole('treeitem', { name: 'PasteCancel', exact: true }).click();
+  await page.evaluate(() => {
+    const dt = new DataTransfer();
+    dt.items.add(new File(['data'], 'clip2.txt', { type: 'text/plain' }));
+    document
+      .querySelector('bm-editor-shell')!
+      .dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
+  });
+  const dialog = page.getByRole('alertdialog');
+  await expect(dialog).toBeVisible();
+  await dialog.getByRole('button', { name: 'Cancel' }).click();
+  await expect(dialog).toHaveCount(0);
+  await expect(page.locator('.bm-toast').filter({ hasText: 'clip2.txt' })).toHaveCount(0);
+});
+
+test('pasting a file with no node selected warns and attaches nothing', async ({ page }) => {
+  await addRoot(page, 200, 200, 'NoSel');
+  await page.keyboard.press('Escape');
+  await page.evaluate(() => {
+    const dt = new DataTransfer();
+    dt.items.add(new File(['data'], 'clip3.txt', { type: 'text/plain' }));
+    document
+      .querySelector('bm-editor-shell')!
+      .dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
+  });
+  await expect(page.locator('.bm-toast').filter({ hasText: 'Select a single node' })).toBeVisible();
+  await expect(page.getByRole('alertdialog')).toHaveCount(0);
+});

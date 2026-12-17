@@ -21,7 +21,6 @@ export function richExtensions() {
       blockquote: false,
       bulletList: false,
       code: false,
-      codeBlock: false,
       dropcursor: false,
       gapcursor: false,
       heading: false,
@@ -77,6 +76,14 @@ let linkCounter = 0;
         (pointerdown)="$event.preventDefault()"
         (click)="toggleMark('underline')"
       ><span class="bm-rich-underline">U</span></button>
+      <button
+        type="button"
+        class="bm-button bm-rich-format"
+        [attr.aria-label]="t('rich.code')"
+        [attr.aria-pressed]="activeMarks().codeBlock"
+        (pointerdown)="$event.preventDefault()"
+        (click)="toggleCodeBlock()"
+      ><span class="bm-rich-code">&lt;/&gt;</span></button>
     </div>
     @if (linkOpen()) {
       <form class="bm-link-form bm-panel" (submit)="applyLink($event)">
@@ -113,7 +120,7 @@ export class RichEditor implements OnDestroy {
   protected readonly linkOpen = signal(false);
   protected readonly linkValue = signal('');
   protected readonly linkError = signal(false);
-  protected readonly activeMarks = signal({ bold: false, italic: false, underline: false });
+  protected readonly activeMarks = signal({ bold: false, italic: false, underline: false, codeBlock: false });
   protected readonly linkId = `bm-link-${++linkCounter}`;
   editor: Editor | null = null;
 
@@ -149,8 +156,10 @@ export class RichEditor implements OnDestroy {
         },
       });
       // TipTap's autofocus is deferred; focus now so keys typed in this task land here.
+      // preventScroll keeps the browser from panning the page when the (mobile) keyboard opens.
       const mode = this.autofocus();
       if (mode) {
+        this.editor.view.dom.focus({ preventScroll: true });
         this.editor.view.focus();
         if (mode === 'end') this.editor.commands.setTextSelection(this.editor.state.doc.content.size);
         else this.editor.commands.selectAll();
@@ -164,11 +173,16 @@ export class RichEditor implements OnDestroy {
     this.editor?.chain().focus().toggleMark(mark).run();
   }
 
+  protected toggleCodeBlock(): void {
+    this.editor?.chain().focus().toggleCodeBlock().run();
+  }
+
   private syncActiveMarks(editor: Editor): void {
     this.activeMarks.set({
       bold: editor.isActive('bold'),
       italic: editor.isActive('italic'),
       underline: editor.isActive('underline'),
+      codeBlock: editor.isActive('codeBlock'),
     });
   }
 

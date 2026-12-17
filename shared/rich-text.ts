@@ -1,6 +1,6 @@
 import { RichDoc, RichNode } from './model';
 
-const ALLOWED_NODES = new Set(['doc', 'paragraph', 'text', 'hardBreak']);
+const ALLOWED_NODES = new Set(['doc', 'paragraph', 'text', 'hardBreak', 'codeBlock']);
 const ALLOWED_MARKS = new Set(['bold', 'italic', 'underline', 'link']);
 
 export function isSafeUrl(url: unknown): url is string {
@@ -82,7 +82,11 @@ function escapeHtml(s: string): string {
 export function richToHtml(doc: RichDoc | undefined): string {
   const clean = sanitizeRichDoc(doc);
   return (clean.content ?? [])
-    .map((block) => `<p>${(block.content ?? []).map(inlineToHtml).join('')}</p>`)
+    .map((block) =>
+      block.type === 'codeBlock'
+        ? `<pre><code>${(block.content ?? []).map((n) => escapeHtml(n.text ?? '')).join('')}</code></pre>`
+        : `<p>${(block.content ?? []).map(inlineToHtml).join('')}</p>`,
+    )
     .join('');
 }
 
@@ -104,8 +108,12 @@ function inlineToHtml(n: RichNode): string {
 export function richToMarkdown(doc: RichDoc | undefined): string {
   const clean = sanitizeRichDoc(doc);
   return (clean.content ?? [])
-    .map((block) =>
-      (block.content ?? [])
+    .map((block) => {
+      if (block.type === 'codeBlock') {
+        const code = (block.content ?? []).map((n) => n.text ?? '').join('');
+        return '```\n' + code + '\n```';
+      }
+      return (block.content ?? [])
         .map((n) => {
           if (n.type === 'hardBreak') return '\n';
           let t = n.text ?? '';
@@ -116,7 +124,7 @@ export function richToMarkdown(doc: RichDoc | undefined): string {
           }
           return t;
         })
-        .join(''),
-    )
+        .join('');
+    })
     .join('\n');
 }

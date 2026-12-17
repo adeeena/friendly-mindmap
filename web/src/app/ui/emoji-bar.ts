@@ -2,7 +2,7 @@ import { ChangeDetectionStrategy, Component, ElementRef, afterRenderEffect, comp
 import { EditorStore } from '../editor/editor-store';
 import { MessageKey, t } from '../i18n';
 import { Icon } from './icon';
-import { EMOJI_CATEGORIES, QuickEmojis, firstEmoji } from './quick-emojis';
+import { QuickEmojis, filterEmojis, firstEmoji } from './quick-emojis';
 
 /** One-click emoji bar under the selection toolbar, plus the full picker as a popover. */
 @Component({
@@ -30,16 +30,16 @@ import { EMOJI_CATEGORIES, QuickEmojis, firstEmoji } from './quick-emojis';
       </div>
       @if (store.emojiPicker()) {
         <div class="bm-emoji-pop bm-panel" role="dialog" [attr.aria-label]="t('emoji.picker')" (keydown.escape)="store.emojiPicker.set(false)">
-          <form class="bm-row" (submit)="useTyped($event, typed.value); typed.value = ''">
+          <form class="bm-row" (submit)="useTyped($event, typed.value); typed.value = ''; query.set('')">
             <label class="visually-hidden" for="bm-emoji-input">{{ t('emoji.input') }}</label>
-            <input id="bm-emoji-input" #typed type="text" autocomplete="off" [attr.placeholder]="t('emoji.input')" (input)="invalid.set(false)" />
+            <input id="bm-emoji-input" #typed type="text" autocomplete="off" [attr.placeholder]="t('emoji.search')" (input)="query.set(typed.value); invalid.set(false)" />
             <button type="submit" class="bm-button">{{ t('emoji.use') }}</button>
           </form>
           @if (invalid()) {
             <p class="bm-error" role="alert">{{ t('emoji.invalid') }}</p>
           }
           <div class="bm-emoji-scroll">
-            @for (cat of categories; track cat.id) {
+            @for (cat of filtered(); track cat.id) {
               <section [attr.aria-labelledby]="'bm-emoji-cat-' + cat.id">
                 <h2 class="bm-emoji-cat" [id]="'bm-emoji-cat-' + cat.id">{{ categoryName(cat.id) }}</h2>
                 <div class="bm-emoji-grid">
@@ -48,6 +48,8 @@ import { EMOJI_CATEGORIES, QuickEmojis, firstEmoji } from './quick-emojis';
                   }
                 </div>
               </section>
+            } @empty {
+              <p class="bm-muted" role="status">{{ t('emoji.noResults') }}</p>
             }
           </div>
           @if (hasOwn()) {
@@ -63,7 +65,8 @@ export class EmojiBar {
   protected readonly store = inject(EditorStore);
   protected readonly quick = inject(QuickEmojis);
   private readonly host = inject<ElementRef<HTMLElement>>(ElementRef);
-  protected readonly categories = EMOJI_CATEGORIES;
+  protected readonly query = signal('');
+  protected readonly filtered = computed(() => filterEmojis(this.query()));
   protected readonly invalid = signal(false);
 
   protected readonly hasOwn = computed(() => {
@@ -101,6 +104,7 @@ export class EmojiBar {
   protected pick(emoji: string): void {
     this.store.setEmoji(emoji);
     this.quick.remember(emoji);
+    this.query.set('');
     this.store.emojiPicker.set(false);
   }
 

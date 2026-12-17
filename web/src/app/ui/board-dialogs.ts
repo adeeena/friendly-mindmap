@@ -1,12 +1,15 @@
 import { ChangeDetectionStrategy, Component, computed, effect, inject, signal } from '@angular/core';
 import { DIALOG_DATA, Dialog, DialogRef } from '@angular/cdk/dialog';
-import { BoardSummary } from '../core/model';
+import { BoardSummary, NodeId } from '../core/model';
 import { EditorStore } from '../editor/editor-store';
 import { CommandRegistry } from '../editor/commands';
+import { descendantsOf } from '../core/commands';
 import { language, t } from '../i18n';
+import { AttachmentPolicyError } from '../persistence/board-repository';
 import { BoardSession } from '../persistence/board-session';
 import { WorkspaceSession } from '../persistence/workspace-session';
 import { WorkspaceFolder } from '../persistence/workspace-folders';
+import { Toaster } from './editor-actions';
 import { Icon } from './icon';
 
 type BoardTreeRow =
@@ -18,6 +21,12 @@ export interface ConfirmData {
   message: string;
   confirm: string;
   danger?: boolean;
+}
+
+/** When set, picking a board sends the root subtree there instead of switching to it. */
+export interface BoardSwitcherData {
+  mode: 'send-subtree';
+  rootId: NodeId;
 }
 
 @Component({
@@ -72,8 +81,11 @@ export function confirmDialog(dialog: Dialog, data: ConfirmData): Promise<boolea
     }
     <form class="bm-bd-new" (submit)="create($event)">
       <label class="visually-hidden" for="bm-new-board">{{ t('boards.newName') }}</label>
-      <input id="bm-new-board" #newName type="text" [attr.placeholder]="t('boards.newName')" cdkFocusInitial maxlength="200" />
+      <input id="bm-new-board" #newName type="text" [attr.placeholder]="t('boards.newName')" cdkFocusInitial maxlength="200" (input)="createError.set(null)" />
       <button type="submit" class="bm-button bm-primary"><bm-icon name="plus" /> {{ t('boards.create') }}</button>
+      @if (createError(); as err) {
+        <p class="bm-error" role="alert">{{ err }}</p>
+      }
     </form>
     <form class="bm-bd-new bm-bd-folder-new" (submit)="createFolder($event, folderName.value, folderParent.value)">
       <label class="visually-hidden" for="bm-new-folder">{{ t('folders.name') }}</label>
@@ -135,12 +147,18 @@ export function confirmDialog(dialog: Dialog, data: ConfirmData): Promise<boolea
             @if (renaming() === row.board.id) {
               <form class="bm-bd-rename" (submit)="rename($event, row.board, nameInput.value)">
                 <label class="visually-hidden" [attr.for]="'bm-rename-' + row.board.id">{{ t('boards.name') }}</label>
-                <input #nameInput [id]="'bm-rename-' + row.board.id" type="text" [value]="row.board.name" maxlength="200" (keydown.escape)="cancelRename($event)" />
+                <input #nameInput [id]="'bm-rename-' + row.board.id" type="text" [value]="row.board.name" maxlength="200"
+                  (keydown.escape)="cancelRename($event)" (input)="renameError.set(null)" />
                 <button type="submit" class="bm-button bm-primary" [attr.aria-label]="t('common.save')" [attr.title]="t('common.save')"><bm-icon name="check" /></button>
                 <button type="button" class="bm-button" [attr.aria-label]="t('common.cancel')" [attr.title]="t('common.cancel')" (click)="cancelRename($event)"><bm-icon name="close" /></button>
+                @if (renameError(); as err) {
+                  <p class="bm-error" role="alert">{{ err }}</p>
+                }
               </form>
             } @else {
-              <button type="button" class="bm-board-open" (click)="open(row.board)" [attr.aria-current]="row.board.id === store.doc().id ? 'true' : null">
+              <button type="button" class="bm-board-open" (click)="open(row.board)"
+                [disabled]="sendMode && row.board.id === store.doc().id"
+                [attr.aria-current]="row.board.id === store.doc().id ? 'true' : null">
                 <span class="bm-bd-mark" aria-hidden="true">
                   @if (row.board.id === store.doc().id) { <bm-icon name="check" [size]="14" /> }
                 </span>
@@ -190,8 +208,13 @@ export class BoardSwitcher {
   protected readonly ref = inject(DialogRef);
   private readonly registry = inject(CommandRegistry);
   private readonly dialog = inject(Dialog);
+  private readonly toaster = inject(Toaster);
+  private readonly data = inject<BoardSwitcherData>(DIALOG_DATA, { optional: true });
+  protected readonly sendMode = this.data?.mode === 'send-subtree';
   protected readonly renaming = signal<string | null>(null);
   protected readonly duplicateFailed = signal(false);
+  protected readonly createError = signal<string | null>(null);
+  protected readonly renameError = signal<string | null>(null);
   protected readonly folderError = signal<string | null>(null);
   protected readonly folders = signal<WorkspaceFolder[]>([]);
   protected readonly renamingFolder = signal<string | null>(null);
@@ -394,13 +417,49 @@ export class BoardSwitcher {
   protected async create(e: Event): Promise<void> {
     e.preventDefault();
     const input = (e.target as HTMLFormElement).querySelector('input')!;
-    await this.session.create(input.value.trim() || t('board.untitled'));
+    const r = await this.session.create(input.value);
+    if (!r.ok) {
+      this.createError.set(t('boards.nameTaken', { name: r.name }));
+      return;
+    }
     this.ref.close();
   }
 
   protected async open(b: BoardSummary): Promise<void> {
+    if (this.sendMode && this.data) {
+      await this.sendSubtree(b);
+      return;
+    }
     await this.session.open(b.id);
     this.ref.close();
+  }
+
+  /** Confirm, then move the root subtree (with attachments) to the picked board. */
+  private async sendSubtree(b: BoardSummary): Promise<void> {
+    const rootId = this.data!.rootId;
+    const doc = this.store.doc();
+    if (!doc.nodes[rootId] || doc.nodes[rootId].parentId) return;
+    const count = 1 + descendantsOf(doc, rootId).length;
+    const ok = await confirmDialog(this.dialog, {
+      title: t('send.title'),
+      message: t('send.message', { node: this.store.label(rootId), count, board: b.name }),
+      confirm: t('send.confirm'),
+      danger: true,
+    });
+    if (!ok) return;
+    try {
+      const r = await this.session.moveSubtreeToBoard(rootId, b.id);
+      if (r) {
+        this.toaster.show(t('toast.sentToBoard', { node: this.store.label(rootId), board: b.name, count: r.moved }), 'info');
+        this.ref.close();
+      }
+    } catch (err) {
+      if (err instanceof AttachmentPolicyError) {
+        this.toaster.show(t('error.attachTooLarge', { name: b.name }), 'error');
+      } else {
+        this.toaster.show(t('send.failed'), 'error');
+      }
+    }
   }
 
   protected startRename(b: BoardSummary): void {
@@ -415,7 +474,12 @@ export class BoardSwitcher {
 
   protected async rename(e: Event, b: BoardSummary, name: string): Promise<void> {
     e.preventDefault();
-    await this.session.rename(b.id, name);
+    const r = await this.session.rename(b.id, name);
+    if (!r.ok) {
+      this.renameError.set(t('boards.nameTaken', { name: r.name }));
+      return;
+    }
+    this.renameError.set(null);
     this.renaming.set(null);
   }
 

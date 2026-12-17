@@ -21,6 +21,18 @@ The system SHALL let users attach files of any type to a node. New guest/basic a
 - **WHEN** the attached file is an image
 - **THEN** the panel shows a thumbnail preview when its bytes are available
 
+#### Scenario: Drop onto the drop zone
+- **WHEN** the user drags a file over the attachments section of the notes panel and releases
+- **THEN** the file is attached to the panel's node and listed, with a visible drop highlight while hovering
+
+#### Scenario: Paste files with confirmation
+- **WHEN** node "A" is selected, the clipboard holds files, and the user presses Ctrl/Cmd+V on the canvas
+- **THEN** a confirmation dialog lists the file names and "A", and the files are attached only after confirming
+
+#### Scenario: Paste files without selection
+- **WHEN** no node is selected, the clipboard holds files, and the user presses Ctrl/Cmd+V on the canvas
+- **THEN** no attachment is created and the user is told a node must be selected first
+
 #### Scenario: Second attachment
 - **WHEN** a guest or basic user adds another file to a node already containing an attachment
 - **THEN** the addition is rejected with a one-attachment-per-block explanation

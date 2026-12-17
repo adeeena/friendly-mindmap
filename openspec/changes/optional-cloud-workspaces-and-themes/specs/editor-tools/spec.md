@@ -32,6 +32,17 @@ The system SHALL support P or V = Pointer, H = Hand, Space held = temporary Hand
 - **WHEN** a user presses Ctrl/Cmd+S while editing node text or notes
 - **THEN** the current text is included in immediate workspace persistence without opening browser Save Page or file export
 
+#### Scenario: H toggles to hand
+- **WHEN** the Pointer tool is active, no text is being edited, and the user presses H
+- **THEN** the Hand tool becomes active and its button shows `aria-pressed="true"`
+
+
+#### Scenario: H toggles back to pointer
+- **WHEN** the Hand tool is active, no text is being edited, and the user presses H
+- **THEN** the Pointer tool becomes active again
+
+
+
 ## ADDED Requirements
 
 ### Requirement: Bottom-left view controls and anchored overlays
