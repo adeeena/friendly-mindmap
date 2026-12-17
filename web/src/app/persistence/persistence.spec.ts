@@ -2,7 +2,7 @@
  * @jest-environment node
  */
 import 'fake-indexeddb/auto';
-import { ROOT_KEY, SCHEMA_VERSION, createBoard, createNode } from '../core/model';
+import { ROOT_KEY, SCHEMA_VERSION, createBoard, createNode, textDoc } from '../core/model';
 import { AttachmentPolicyError, BoardRecord, MemoryBoardRepository, RevisionConflictError } from './board-repository';
 import { IndexedDbBoardRepository } from './indexeddb-repository';
 import { MIGRATIONS, NewerSchemaError, migrateBoard } from './migrations';
@@ -40,6 +40,26 @@ describe.each([
     await expect(repo.save(record('a'), 2)).rejects.toBeInstanceOf(RevisionConflictError);
   });
 
+  it('refuses unsupported and older-schema writes without changing the saved board', async () => {
+    const repo = make();
+    const current = record('schema', 'Current');
+    const doc = createBoard('Current', 'schema');
+    doc.nodes['source'] = createNode({ id: 'source' });
+    doc.children[ROOT_KEY] = ['source'];
+    doc.references = { ref: { id: 'ref', from: 'source', boardId: 'other', nodeId: 'target' } };
+    doc.editStamps = { 'node/source/text': { timestamp: 100, writerId: 'device' } };
+    doc.contentEditedAt = 100;
+    current.doc = doc;
+    await repo.save(current, null);
+    await expect(repo.save({ ...current, schemaVersion: SCHEMA_VERSION - 1 }, 1)).rejects.toBeInstanceOf(NewerSchemaError);
+    await expect(repo.save({ ...record('future'), schemaVersion: SCHEMA_VERSION + 1 }, null)).rejects.toBeInstanceOf(NewerSchemaError);
+    const saved = await repo.load('schema');
+    expect(saved).toMatchObject({ name: 'Current', schemaVersion: SCHEMA_VERSION, revision: 1 });
+    expect(migrateBoard(saved).doc).toEqual(doc);
+    expect(await repo.list()).toContainEqual({ id: 'schema', name: 'Current', updatedAt: current.updatedAt, contentEditedAt: 100 });
+    expect(await repo.load('future')).toBeNull();
+  });
+
   it('stores, lists and deletes attachments with the board', async () => {
     const repo = make();
     await repo.save(record('a'), null);
@@ -51,6 +71,45 @@ describe.each([
     await repo.delete('a');
     expect(await repo.load('a')).toBeNull();
     expect(await repo.listAttachmentIds('a')).toEqual([]);
+  });
+
+  it('saves batched boards and copied files atomically', async () => {
+    const repo = make();
+    const source = record('source');
+    const meta = { id: 'file', name: 'keep.txt', mime: 'text/plain', size: 4 };
+    const sourceDoc = createBoard('Source', 'source');
+    sourceDoc.nodes.node = createNode({ id: 'node', attachments: [meta] });
+    sourceDoc.children[ROOT_KEY] = ['node'];
+    await repo.save({ ...source, doc: sourceDoc }, null);
+    await repo.putAttachment('source', meta, new Blob(['data']), { nodeId: 'node', attachments: [meta] });
+
+    const destination = record('destination', 'Destination');
+    const destinationDoc = createBoard('Destination', 'destination');
+    destinationDoc.nodes.node = createNode({ id: 'node', attachments: [meta] });
+    destinationDoc.children[ROOT_KEY] = ['node'];
+    const writes = [
+      { record: { ...destination, doc: destinationDoc }, expectedRevision: null },
+      { record: { ...source, doc: sourceDoc, name: 'Source updated' }, expectedRevision: 1 },
+    ];
+    await expect(repo.saveBatch(writes, [{
+      sourceBoardId: 'source', sourceId: meta.id, boardId: 'destination', meta,
+      context: { nodeId: 'node', attachments: [meta] },
+    }])).resolves.toHaveLength(2);
+    expect(await (await repo.getAttachment('destination', meta.id))?.text()).toBe('data');
+    expect((await repo.load('source'))?.revision).toBe(2);
+    expect((await repo.load('source'))?.name).toBe('Source updated');
+
+    const failed = record('failed');
+    await expect(repo.saveBatch([
+      { record: failed, expectedRevision: null },
+      { record: { ...source, name: 'Must not apply' }, expectedRevision: 2 },
+    ], [{
+      sourceBoardId: 'source', sourceId: 'missing', boardId: 'failed',
+      meta: { ...meta, id: 'missing-copy' }, context: { nodeId: 'node', attachments: [] },
+    }])).rejects.toThrow();
+    expect(await repo.load('failed')).toBeNull();
+    expect((await repo.load('source'))?.name).toBe('Source updated');
+    expect((await repo.load('source'))?.revision).toBe(2);
   });
 
   it('stores meta values', async () => {
@@ -90,6 +149,67 @@ it('keeps legacy over-limit IndexedDB bytes readable and removable without migra
 });
 
 describe('migrations', () => {
+  it('creates deterministic adjacent checklist copies without altering legacy child subtrees', () => {
+    const doc = createBoard('Legacy todos', 'legacy-todos');
+    const longTitle = 'a'.repeat(2501);
+    doc.nodes['root'] = createNode({ id: 'root', text: textDoc('Parent'), todo: true });
+    doc.nodes['child'] = createNode({
+      id: 'child', parentId: 'root', text: textDoc(longTitle), checked: true, todo: true,
+      note: textDoc('Keep note'), attachments: [{ id: 'file', name: 'file.txt', mime: 'text/plain', size: 3 }],
+    });
+    doc.nodes['grandchild'] = createNode({ id: 'grandchild', parentId: 'child', text: textDoc('Nested'), checked: false });
+    doc.children[ROOT_KEY] = ['root'];
+    doc.children['root'] = ['child'];
+    doc.children['child'] = ['grandchild'];
+    doc.links['link'] = { id: 'link', from: 'root', to: 'grandchild' };
+    const input = { schemaVersion: 3, doc, camera: { x: 0, y: 0, zoom: 1 }, updatedAt: 1 };
+    const first = migrateBoard(input);
+    const second = migrateBoard(input);
+    expect(second.doc).toEqual(first.doc);
+    expect(first.doc.nodes['child']).toEqual(doc.nodes['child']);
+    expect(first.doc.nodes['grandchild']).toEqual(doc.nodes['grandchild']);
+    expect(first.doc.links).toEqual(doc.links);
+    const parentCopy = first.doc.children[ROOT_KEY][1];
+    const nestedCopy = first.doc.children['root'][1];
+    expect(first.doc.nodes[parentCopy]).toMatchObject({
+      kind: 'checklist', parentId: null, items: [{ text: longTitle, checked: true }],
+    });
+    expect(first.doc.nodes[nestedCopy]).toMatchObject({
+      kind: 'checklist', parentId: 'root', items: [{ text: 'Nested', checked: false }],
+    });
+    expect(first.doc.children['child']).toEqual(['grandchild']);
+    expect(migrateBoard(first).doc).toEqual(first.doc);
+  });
+
+  it('migrates the former 20,000-node maximum without exceeding the new node limit', () => {
+    const doc = createBoard('Maximum', 'maximum');
+    for (let i = 0; i < 20_000; i++) {
+      const id = `n${i}`;
+      doc.nodes[id] = createNode({ id, todo: true });
+      doc.children[ROOT_KEY].push(id);
+    }
+    const migrated = migrateBoard({ schemaVersion: 3, doc });
+    expect(Object.keys(migrated.doc.nodes)).toHaveLength(40_000);
+    expect(migrated.doc.children[ROOT_KEY]).toHaveLength(40_000);
+    expect(new TextEncoder().encode(JSON.stringify(migrated.doc)).byteLength).toBeLessThan(16 * 1024 * 1024);
+    expect(migrateBoard(migrated).doc).toEqual(migrated.doc);
+  }, 30_000);
+
+  it('avoids existing node identities and assigns colliding migration identities deterministically', () => {
+    const doc = createBoard('Collisions', 'collisions');
+    const a = 'p'.repeat(70) + 'a';
+    const b = 'p'.repeat(70) + 'b';
+    const occupied = `legacy-todo:${'p'.repeat(70)}`;
+    for (const id of [b, occupied, a]) doc.nodes[id] = createNode({ id, ...(id !== occupied ? { todo: true } : {}) });
+    doc.children[ROOT_KEY] = [a, occupied, b];
+    const reverse = { ...doc, nodes: Object.fromEntries(Object.entries(doc.nodes).reverse()) };
+    const first = migrateBoard({ schemaVersion: 3, doc }).doc;
+    const second = migrateBoard({ schemaVersion: 3, doc: reverse }).doc;
+    expect(first.children[ROOT_KEY]).toEqual(second.children[ROOT_KEY]);
+    expect(first.children[ROOT_KEY]).toHaveLength(5);
+    expect(first.nodes[occupied]).toEqual(doc.nodes[occupied]);
+  });
+
   it('passes current version through with validation', () => {
     const b = migrateBoard({ ...record('a'), revision: 3 });
     expect(b.schemaVersion).toBe(SCHEMA_VERSION);
@@ -100,15 +220,64 @@ describe('migrations', () => {
   it('loads a v1 board with no offsets or edge styles', () => {
     const doc = createBoard('Old', 'old');
     doc.nodes['r'] = createNode({ id: 'r' });
-    doc.nodes['c'] = createNode({ id: 'c', parentId: 'r', x: 40, y: 8 });
+    doc.nodes['c'] = createNode({
+      id: 'c', parentId: 'r', x: 40, y: 8, note: textDoc('keep this note'),
+      attachments: [{ id: 'file', name: 'file.txt', mime: 'text/plain', size: 3 }],
+    });
     doc.children[ROOT_KEY] = ['r'];
     doc.children['r'] = ['c'];
+    doc.links['link'] = { id: 'link', from: 'r', to: 'c' };
     const b = migrateBoard({ schemaVersion: 1, doc, camera: { x: 0, y: 0, zoom: 1 } });
     expect(b.schemaVersion).toBe(SCHEMA_VERSION);
     expect(b.doc.nodes['c'].parentId).toBe('r');
     expect(b.doc.nodes['c'].x).toBe(40);
     expect(b.doc.nodes['c'].layoutOffset).toBeUndefined();
     expect(b.doc.nodes['c'].edgeStyle).toBeUndefined();
+    expect(b.doc.nodes['c'].note).toEqual(doc.nodes['c'].note);
+    expect(b.doc.nodes['c'].attachments).toEqual(doc.nodes['c'].attachments);
+    expect(b.doc.links).toEqual(doc.links);
+    expect(b.doc.contentEditedAt).toBeUndefined();
+  });
+
+  it('preserves versioned references and edit stamps without inventing legacy edit times', () => {
+    const original = createBoard('New', 'board');
+    original.nodes['source'] = createNode({ id: 'source' });
+    original.children[ROOT_KEY] = ['source'];
+    const doc = {
+      ...original,
+      contentEditedAt: 12345,
+      references: { ref: { id: 'ref', from: 'source', boardId: 'other', nodeId: 'target' } },
+      editStamps: { 'node/source/text': { timestamp: 12345, writerId: 'device-a' } },
+    };
+    const current = migrateBoard({ ...record('board'), doc }).doc;
+    expect(current).toEqual(doc);
+    expect(migrateBoard({ ...record('board'), schemaVersion: 2, doc: original }).doc.contentEditedAt).toBeUndefined();
+    expect(() => migrateBoard({ ...record('board'), doc: { ...doc, contentEditedAt: -1 } })).toThrow();
+    expect(() => migrateBoard({ ...record('board'), doc: { ...doc, references: { ref: { ...doc.references.ref, from: 'missing' } } } })).toThrow();
+    expect(() => migrateBoard({ ...record('board'), doc: { ...doc, editStamps: { key: { timestamp: NaN, writerId: 'device' } } } })).toThrow();
+  });
+
+  it('preserves valid sibling order while removing duplicate and unrelated entries', () => {
+    const doc = createBoard('Order', 'order');
+    for (const id of ['a', 'b', 'c']) doc.nodes[id] = createNode({ id, parentId: 'root' });
+    doc.nodes['root'] = createNode({ id: 'root' });
+    doc.children[ROOT_KEY] = ['root'];
+    doc.children['root'] = ['c', 'missing', 'c', 'a'];
+    expect(migrateBoard({ schemaVersion: SCHEMA_VERSION, doc }).doc.children['root']).toEqual(['c', 'a', 'b']);
+  });
+
+  it('validates deep hierarchies and breaks cycles without detaching unrelated ancestors', () => {
+    const doc = createBoard('Deep', 'deep');
+    for (let i = 0; i < 16_000; i++) {
+      const id = `n${i}`;
+      doc.nodes[id] = createNode({ id, parentId: i < 15_999 ? `n${i + 1}` : null });
+    }
+    doc.nodes['n15999'].parentId = 'n15998';
+    const result = migrateBoard({ schemaVersion: SCHEMA_VERSION, doc }).doc;
+    expect(result.nodes['n0'].parentId).toBe('n1');
+    expect(result.nodes['n15998'].parentId).toBeNull();
+    expect(result.nodes['n15999'].parentId).toBe('n15998');
+    expect(result.children[ROOT_KEY]).toEqual(['n15998']);
   });
 
   it('keeps valid offsets and edge styles and drops invalid ones', () => {
@@ -159,6 +328,6 @@ describe('migrations', () => {
     const steps = { 1: (r: Record<string, unknown>) => ({ ...r, camera: { x: 5, y: 0, zoom: 1 } }) };
     const b = migrateBoard({ ...record('a'), schemaVersion: 1 }, steps, 2);
     expect(b.camera.x).toBe(5);
-    expect(Object.keys(MIGRATIONS)).toEqual(['1']);
+    expect(Object.keys(MIGRATIONS)).toEqual(['1', '2', '3']);
   });
 });

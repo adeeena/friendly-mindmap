@@ -26,7 +26,10 @@ describe('same-origin cloud transport', () => {
   it('validates remote metadata and binds private reads to the captured session', async () => {
     const id = randomUUID();
     const updatedAt = '2026-11-12T10:00:00.000Z';
-    const summary = { id, name: 'Remote', revision: '9007199254740993', updatedAt, deletedAt: null };
+    const summary = {
+      id, name: 'Remote', revision: '9007199254740993', updatedAt, deletedAt: null,
+      folderId: null, folderRevision: '0',
+    };
     request.mockResolvedValueOnce(response([summary]));
     expect(await client.list(authenticated, signal)).toEqual([{ ...summary, updatedAt: Date.parse(updatedAt) }]);
     expect(request.mock.calls[0]![0]).toBe('/api/boards?includeDeleted=true');
@@ -49,6 +52,9 @@ describe('same-origin cloud transport', () => {
     expect(request.mock.calls[0]![1].headers).toEqual({ 'X-Session-Id': authenticated.sessionId });
     request.mockResolvedValueOnce(new Response('abc', { headers: { 'Content-Length': '4' } }));
     await expect(client.download(randomUUID(), meta.id, meta, authenticated, signal)).rejects.toBeInstanceOf(CloudProtocolError);
+    request.mockResolvedValueOnce(response({ error: { code: 'SESSION_CHANGED' } }, 401));
+    await expect(client.download(randomUUID(), meta.id, meta, authenticated, signal))
+      .rejects.toMatchObject({ status: 401, code: 'SESSION_CHANGED' });
   });
 
   it('resumes acknowledged parts without reading them and validates byte-complete finalization', async () => {
@@ -118,6 +124,31 @@ describe('same-origin cloud transport', () => {
     const first = request.mock.calls[0]![1].body;
     expect(first).toBe(request.mock.calls[1]![1].body);
     expect(JSON.parse(String(first))).toMatchObject({ mutationId: operation.mutationId, expectedRevision: '9007199254740993' });
+  });
+
+  it('retries a frozen older-schema mutation without changing its request fingerprint', async () => {
+    const doc = createBoard('Legacy retry');
+    const operation: PendingMutation = {
+      id: 1, mutationId: randomUUID(), boardId: doc.id, sequence: 1, kind: 'save', state: 'sending',
+      expectedRevision: '1',
+      record: { id: doc.id, name: doc.name, doc, camera: { x: 0, y: 0, zoom: 1 }, schemaVersion: 2, updatedAt: 1 },
+    };
+    request.mockResolvedValue(response({ id: doc.id, revision: '2' }));
+    await client.commit(operation, authenticated, signal);
+    expect(JSON.parse(String(request.mock.calls[0]![1].body))).toMatchObject({
+      mutationId: operation.mutationId, expectedRevision: '1', schemaVersion: 2, doc,
+    });
+  });
+
+  it('does not send an unsupported newer-schema mutation', async () => {
+    const doc = createBoard('Future');
+    const operation: PendingMutation = {
+      id: 1, mutationId: randomUUID(), boardId: doc.id, sequence: 1, kind: 'save', state: 'sending',
+      expectedRevision: '1',
+      record: { id: doc.id, name: doc.name, doc, camera: { x: 0, y: 0, zoom: 1 }, schemaVersion: SCHEMA_VERSION + 1, updatedAt: 1 },
+    };
+    await expect(client.commit(operation, authenticated, signal)).rejects.toThrow('newer than supported');
+    expect(request).not.toHaveBeenCalled();
   });
 
   it.each([{ id: randomUUID(), revision: '2' }, { revision: 2 }, { revision: '0' }, { revision: '9223372036854775808' }])(

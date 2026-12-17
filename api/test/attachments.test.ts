@@ -2,7 +2,9 @@ import assert from 'node:assert/strict';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { test } from 'node:test';
 import { PutObjectCommand } from '@aws-sdk/client-s3';
+import { createBoard, createNode } from '../../shared/model';
 import { buildApp } from '../src/app';
+import { validateAttachmentReferences } from '../src/boards';
 import { digest, hashPassword } from '../src/credentials';
 import { migrate, readMigrations } from '../src/migrations';
 import { isolatedPostgres } from './postgres';
@@ -38,6 +40,26 @@ test('private real S3 attachments enforce owner refs and safe download headers',
       (id,board_id,owner_id,uploader_id,storage_key,name,mime,size_bytes,checksum,state)
       VALUES ($1::uuid,$2,$3,$3,$1::text,$4,'image/svg+xml',$5,$6,'ready')`,
     [attachment, board, owner, 'image.svg', Buffer.byteLength(content), digest(content)]);
+    const second = randomUUID();
+    await storage.client.send(new PutObjectCommand({ Bucket: storage.config.bucket, Key: second, Body: content }));
+    await database.pool.query(`INSERT INTO board_attachments
+      (id,board_id,owner_id,uploader_id,storage_key,name,mime,size_bytes,checksum,state)
+      VALUES ($1::uuid,$2,$3,$3,$1::text,$4,'image/svg+xml',$5,$6,'ready')`,
+    [second, board, owner, 'second.svg', Buffer.byteLength(content), digest(content)]);
+    const doc = createBoard('Files', board);
+    doc.nodes['one'] = createNode({ id: 'one', attachments: [{ id: attachment, name: 'image.svg', mime: 'image/svg+xml', size: Buffer.byteLength(content) }] });
+    doc.nodes['two'] = createNode({ id: 'two', attachments: [{ id: second, name: 'second.svg', mime: 'image/svg+xml', size: Buffer.byteLength(content) }] });
+    const head = storage.head.bind(storage);
+    let headCalls = 0;
+    storage.head = async (key) => { headCalls++; return head(key); };
+    const client = await database.pool.connect();
+    try {
+      await validateAttachmentReferences(client, doc, 'basic', storage);
+      assert.equal(headCalls, 2, 'each stored file is checked only once');
+    } finally {
+      client.release();
+      storage.head = head;
+    }
     await database.pool.query('INSERT INTO board_attachment_refs(board_id,node_id,attachment_id) VALUES ($1,$2,$3)', [board, 'node', attachment]);
     const login = async (username: string) => {
       const result = await instance.inject({

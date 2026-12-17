@@ -78,6 +78,28 @@ describe('workspace recovery journal', () => {
     expect(storage.length).toBe(0);
   });
 
+  it('recovers older-schema journals without losing edits or duplicating already saved work', async () => {
+    const storage = new TestStorage();
+    const repo = new PersistentRepository();
+    const old = { ...snapshot('board', 'Old'), schemaVersion: SCHEMA_VERSION - 1 };
+    await repo.save(old, null);
+    const journal = new RecoveryJournal(storage, guest);
+    const entry = journal.capture({ ...snapshot('board', 'Latest'), schemaVersion: SCHEMA_VERSION - 1 }, 1);
+    await new RecoveryJournal(storage, guest).recover(repo, copyName);
+    expect(await repo.load('board')).toMatchObject({ name: 'Latest', schemaVersion: SCHEMA_VERSION });
+    expect(storage.length).toBe(0);
+    const saved = await repo.load('board');
+    expect(saved).not.toBeNull();
+    storage.setItem(entry.key, JSON.stringify({
+      format: 1, sequence: entry.sequence, recoveryId: entry.recoveryId,
+      baseRevision: 1, record: { ...entry.record },
+    }));
+    await new RecoveryJournal(storage, guest).recover(repo, copyName);
+    expect(await repo.list()).toHaveLength(1);
+    expect((await repo.load('board'))?.revision).toBe(saved!.revision);
+    expect(storage.length).toBe(0);
+  });
+
   it('preserves a concurrent original and uses a stable recovery copy identity', async () => {
     const storage = new TestStorage();
     const repo = new PersistentRepository();

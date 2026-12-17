@@ -13,6 +13,10 @@ textarea {
 }
 
 .bm-shell {
+  --bm-safe-top: env(safe-area-inset-top, 0px);
+  --bm-safe-right: env(safe-area-inset-right, 0px);
+  --bm-safe-bottom: env(safe-area-inset-bottom, 0px);
+  --bm-safe-left: env(safe-area-inset-left, 0px);
   position: relative;
   display: grid;
   grid-template-rows: minmax(0, 1fr);
@@ -52,8 +56,10 @@ textarea {
   display: flex;
   flex-direction: column;
   gap: 4px;
-  margin-top: 56px;
-  max-height: 40%;
+  margin-top: calc(var(--bm-visual-top, 0px) + 56px);
+  margin-right: calc(var(--bm-visual-right, 0px) + var(--bm-safe-right, 0px));
+  margin-left: max(0px, calc(var(--bm-visual-left, 0px) + var(--bm-safe-left, 0px) - 52px));
+  max-height: min(40%, max(40px, calc(var(--bm-visual-height, 100dvh) - 200px - var(--bm-safe-bottom, 0px))));
   overflow: auto;
   padding: 8px;
 }
@@ -63,13 +69,14 @@ textarea {
 // Vertical rail on the left; becomes a horizontal bar on narrow screens.
 .bm-toolbar {
   position: relative;
+  left: calc(var(--bm-visual-left, 0px) + var(--bm-safe-left, 0px));
   display: flex;
   flex-direction: column;
   align-items: center;
   gap: 4px;
-  margin: 8px 0 8px 8px;
+  margin: calc(var(--bm-visual-top, 0px) + max(8px, var(--bm-safe-top, 0px))) 0 8px 8px;
   padding: 4px;
-  max-height: calc(100% - 16px);
+  max-height: min(calc(100% - 16px), calc(var(--bm-visual-height, 100dvh) - max(8px, var(--bm-safe-top, 0px)) - max(8px, var(--bm-safe-bottom, 0px))));
   overflow-y: auto;
   scrollbar-width: none;
   z-index: 5;
@@ -103,8 +110,9 @@ textarea {
   display: flex;
   align-items: center;
   gap: 8px;
-  top: 12px;
-  right: 12px;
+  top: calc(var(--bm-visual-top, 0px) + max(12px, var(--bm-safe-top, 0px)));
+  right: calc(var(--bm-visual-right, 0px) + max(12px, var(--bm-safe-right, 0px)));
+  max-width: max(0px, calc(var(--bm-visual-width, 100vw) - var(--bm-safe-left, 0px) - var(--bm-safe-right, 0px) - 64px));
   z-index: 12;
   padding: 4px;
 }
@@ -129,6 +137,17 @@ textarea {
   display: flex;
   align-items: center;
   gap: 8px;
+}
+
+.bm-account-busy {
+  position: absolute;
+  top: 100%;
+  right: 0;
+  max-width: min(280px, calc(100vw - 24px));
+  padding: 6px 8px;
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  background: var(--surface);
 }
 
 .bm-account-identity {
@@ -330,24 +349,21 @@ textarea {
     grid-column: 2;
     grid-row: 1;
   }
-  .bm-banners {
-    margin-top: 56px;
-  }
   .bm-toolbar {
     flex-direction: column;
-    margin: 8px 4px;
+    margin: calc(var(--bm-visual-top, 0px) + max(8px, var(--bm-safe-top, 0px))) 4px 8px;
     gap: 2px;
-    max-height: calc(100% - 16px);
+    max-height: min(calc(100% - 16px), calc(var(--bm-visual-height, 100dvh) - max(8px, var(--bm-safe-top, 0px)) - max(8px, var(--bm-safe-bottom, 0px))));
     overflow: hidden auto;
   }
   .bm-account-corner {
-    top: 8px;
-    right: 8px;
-    max-width: calc(100vw - 64px);
+    top: calc(var(--bm-visual-top, 0px) + max(8px, var(--bm-safe-top, 0px)));
+    right: calc(var(--bm-visual-right, 0px) + max(8px, var(--bm-safe-right, 0px)));
+    max-width: max(0px, calc(var(--bm-visual-width, 100vw) - var(--bm-safe-left, 0px) - var(--bm-safe-right, 0px) - 64px));
     gap: 6px;
   }
   .bm-shell.notes-open .bm-account-corner {
-    right: 8px;
+    right: calc(var(--bm-visual-right, 0px) + max(8px, var(--bm-safe-right, 0px)));
   }
   .bm-account-actions {
     gap: 4px;
@@ -368,20 +384,6 @@ textarea {
 @media (max-width: 400px) {
   .bm-account-tools .bm-button span {
     display: none;
-  }
-}
-
-@media (min-width: 701px) and (max-width: 900px) {
-  .bm-context-toolbar {
-    top: 64px;
-  }
-
-  .bm-emoji-bar {
-    top: 116px;
-  }
-
-  .bm-emoji-pop {
-    top: 168px;
   }
 }
 
@@ -407,7 +409,7 @@ textarea {
 .bm-viewport {
   position: absolute;
   inset: 0;
-  overflow: hidden;
+  overflow: clip;
   touch-action: none;
   user-select: none;
   -webkit-user-select: none;
@@ -597,6 +599,7 @@ textarea {
 
   &.checklist {
     min-width: 180px;
+    width: 320px;
   }
 }
 
@@ -839,13 +842,33 @@ textarea {
   }
 }
 
-.bm-check-text {
+.bm-check-text-wrap {
+  display: grid;
   flex: 1;
   min-width: 0;
+  &::after {
+    content: attr(data-value) ' ';
+    visibility: hidden;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+}
+
+.bm-check-text,
+.bm-check-text-wrap::after {
+  grid-area: 1 / 1;
+  font: inherit;
+  line-height: inherit;
   border: 0 !important;
   min-height: 24px !important;
   padding: 0 2px !important;
   background: transparent !important;
+}
+
+.bm-check-text {
+  width: 100%;
+  overflow: hidden;
+  resize: none;
 }
 
 .bm-add-item {
@@ -861,11 +884,11 @@ textarea {
 
 .bm-context-toolbar {
   position: absolute;
-  top: 4px;
-  left: 50%;
+  top: calc(var(--bm-canvas-visible-top, 0px) + 4px);
+  left: calc((100% + var(--bm-canvas-visible-left, 0px) - var(--bm-canvas-visible-right, 0px)) / 2);
   transform: translateX(-50%);
   width: max-content;
-  max-width: calc(100% - 16px);
+  max-width: max(0px, calc(100% - var(--bm-canvas-visible-left, 0px) - var(--bm-canvas-visible-right, 0px) - 16px));
   overflow-x: auto;
   scrollbar-width: none;
   display: flex;
@@ -886,11 +909,11 @@ textarea {
 // Quick emoji bar sits just under the selection toolbar; the picker opens below it.
 .bm-emoji-bar {
   position: absolute;
-  top: 56px;
-  left: 50%;
+  top: calc(var(--bm-canvas-visible-top, 0px) + 56px);
+  left: calc((100% + var(--bm-canvas-visible-left, 0px) - var(--bm-canvas-visible-right, 0px)) / 2);
   transform: translateX(-50%);
   width: max-content;
-  max-width: calc(100% - 16px);
+  max-width: max(0px, calc(100% - var(--bm-canvas-visible-left, 0px) - var(--bm-canvas-visible-right, 0px) - 16px));
   display: flex;
   align-items: center;
   gap: 2px;
@@ -907,14 +930,14 @@ textarea {
 
 .bm-emoji-pop {
   position: absolute;
-  top: 108px;
-  left: 50%;
+  top: calc(var(--bm-canvas-visible-top, 0px) + 108px);
+  left: calc((100% + var(--bm-canvas-visible-left, 0px) - var(--bm-canvas-visible-right, 0px)) / 2);
   transform: translateX(-50%);
   display: flex;
   flex-direction: column;
   gap: 8px;
-  width: min(340px, calc(100% - 16px));
-  max-height: min(380px, calc(100% - 120px));
+  width: min(340px, max(0px, calc(100% - var(--bm-canvas-visible-left, 0px) - var(--bm-canvas-visible-right, 0px) - 16px)));
+  max-height: min(380px, max(0px, calc(100% - var(--bm-canvas-visible-top, 0px) - var(--bm-canvas-visible-bottom, 0px) - 120px)));
   padding: 8px;
   z-index: 7;
 
@@ -927,6 +950,36 @@ textarea {
     grid-template-columns: repeat(8, 1fr);
     justify-items: center;
     gap: 0;
+  }
+}
+
+@media (max-width: 900px) {
+  .bm-context-toolbar {
+    top: calc(var(--bm-canvas-visible-top, 0px) + 64px);
+  }
+
+  .bm-emoji-bar {
+    top: calc(var(--bm-canvas-visible-top, 0px) + 116px);
+  }
+
+  .bm-emoji-pop {
+    top: calc(var(--bm-canvas-visible-top, 0px) + 168px);
+    max-height: min(380px, max(0px, calc(100% - var(--bm-canvas-visible-top, 0px) - var(--bm-canvas-visible-bottom, 0px) - 180px)));
+  }
+
+  .bm-banners + .bm-canvas {
+    .bm-context-toolbar {
+      top: calc(var(--bm-canvas-visible-top, 0px) + 4px);
+    }
+
+    .bm-emoji-bar {
+      top: calc(var(--bm-canvas-visible-top, 0px) + 56px);
+    }
+
+    .bm-emoji-pop {
+      top: calc(var(--bm-canvas-visible-top, 0px) + 108px);
+      max-height: min(380px, max(0px, calc(100% - var(--bm-canvas-visible-top, 0px) - var(--bm-canvas-visible-bottom, 0px) - 120px)));
+    }
   }
 }
 
@@ -960,6 +1013,13 @@ textarea {
 .bm-color-menu {
   max-height: calc(100dvh - 96px);
   overflow-y: auto;
+}
+
+.cdk-overlay-container .cdk-overlay-connected-position-bounding-box .bm-menu {
+  min-width: min(200px, max(0px, calc(var(--bm-visual-width, 100vw) - max(8px, var(--bm-safe-left, 0px)) - max(8px, var(--bm-safe-right, 0px)))));
+  max-width: max(0px, calc(var(--bm-visual-width, 100vw) - max(8px, var(--bm-safe-left, 0px)) - max(8px, var(--bm-safe-right, 0px))));
+  max-height: max(0px, calc(var(--bm-visual-height, 100dvh) - max(8px, var(--bm-safe-top, 0px)) - max(8px, var(--bm-safe-bottom, 0px))));
+  overflow: auto;
 }
 
 .bm-swatch-wrap {
@@ -1084,7 +1144,7 @@ textarea {
 
 .bm-corner {
   position: absolute;
-  bottom: 12px;
+  bottom: calc(var(--bm-canvas-visible-bottom, 0px) + 12px);
   display: flex;
   align-items: flex-end;
   gap: 8px;
@@ -1092,7 +1152,8 @@ textarea {
 }
 
 .bm-corner-right {
-  right: 12px;
+  right: calc(var(--bm-canvas-visible-right, 0px) + 12px);
+  max-width: max(0px, calc(100% - var(--bm-canvas-visible-left, 0px) - var(--bm-canvas-visible-right, 0px) - 16px));
   flex-direction: column;
   align-items: flex-end;
   gap: 8px;
@@ -1103,6 +1164,8 @@ textarea {
   align-items: center;
   gap: 2px;
   padding: 2px;
+  max-width: 100%;
+  overflow-x: auto;
 }
 
 .bm-corner-sep {
@@ -1196,16 +1259,18 @@ textarea {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 6px;
-  padding: 4px 0;
+  gap: 8px;
+  margin-top: 8px;
+  padding: 10px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface-2);
 }
 
 .bm-att-name {
   flex: 1 1 7rem;
   min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
 }
 
 .bm-att-info {
@@ -1221,8 +1286,15 @@ textarea {
 
 .bm-att-buttons {
   display: flex;
+  flex-wrap: wrap;
   gap: 2px;
   margin-left: auto;
+
+  .bm-button {
+    min-width: 44px;
+    min-height: 44px;
+    justify-content: center;
+  }
 }
 
 .bm-att-state {
@@ -1277,7 +1349,10 @@ textarea {
   margin-top: 8px;
 
   .bm-file-btn {
+    flex: 1 1 130px;
+    justify-content: center;
     margin-top: 0;
+    min-height: 44px;
   }
 }
 
@@ -1290,6 +1365,11 @@ textarea {
 .bm-file-btn {
   margin-top: 8px;
   border: 1px dashed var(--border-strong);
+
+  &:focus-within {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
 }
 
 .bm-preview {
@@ -1344,7 +1424,7 @@ textarea {
   flex-direction: column;
   gap: 12px;
   width: min(520px, calc(100vw - 24px));
-  max-height: calc(100dvh - 48px);
+  max-height: calc(var(--bm-visual-height, 100dvh) - 48px);
   padding: 16px;
   overflow: auto;
 
@@ -1420,6 +1500,17 @@ textarea {
   background: rgb(0 0 0 / 35%);
 }
 
+.cdk-overlay-container .cdk-global-overlay-wrapper {
+  position: fixed;
+  top: var(--bm-visual-top, 0px);
+  left: var(--bm-visual-left, 0px);
+  width: var(--bm-visual-width, 100%);
+  height: var(--bm-visual-height, 100%);
+  box-sizing: border-box;
+  padding: max(8px, env(safe-area-inset-top)) max(8px, env(safe-area-inset-right))
+    max(8px, env(safe-area-inset-bottom)) max(8px, env(safe-area-inset-left));
+}
+
 .cdk-overlay-backdrop.bm-blur-backdrop {
   backdrop-filter: blur(3px);
 }
@@ -1429,7 +1520,7 @@ textarea {
   flex-direction: column;
   gap: 0;
   width: min(640px, calc(100vw - 24px));
-  height: min(400px, calc(100dvh - 24px));
+  height: min(400px, calc(var(--bm-visual-height, 100dvh) - 24px));
   padding: 0;
   overflow: hidden;
   border-radius: 12px;
@@ -1609,11 +1700,29 @@ textarea {
     padding: 8px;
     border-inline-end: 0;
     border-bottom: 1px solid var(--border);
-    overflow-x: auto;
+    overflow: hidden;
 
     [role='tablist'] {
+      flex: 1;
       flex-direction: row;
+      gap: 6px;
+      overflow-x: auto;
     }
+  }
+
+  .bm-set-tab {
+    flex: 1 0 auto;
+    justify-content: center;
+    min-height: 44px;
+  }
+
+  .bm-set-panel {
+    padding: 20px 16px;
+  }
+
+  .bm-settings select {
+    width: 100%;
+    min-height: 44px;
   }
 
   .bm-set-version {
@@ -1629,6 +1738,28 @@ textarea {
   &.bm-wrap {
     flex-wrap: wrap;
     justify-content: flex-start;
+  }
+}
+
+.bm-reference-list {
+  display: grid;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+
+  li {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+
+  .bm-reference-target {
+    flex: 1;
+    min-width: 0;
+    overflow-wrap: anywhere;
+    text-align: start;
   }
 }
 
@@ -1717,6 +1848,34 @@ textarea {
   }
 }
 
+.bm-bd-folder-new {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+
+  input {
+    grid-column: 1 / -1;
+    width: 100%;
+  }
+
+  select {
+    min-width: 0;
+    max-width: 100%;
+  }
+}
+
+.bm-bd-sort {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 16px;
+
+  select {
+    min-width: 0;
+    max-width: 100%;
+  }
+}
+
 .bm-bd-list {
   flex: 1;
   min-height: 0;
@@ -1740,6 +1899,10 @@ textarea {
 
   &.current {
     background: color-mix(in srgb, var(--accent) 14%, var(--surface));
+
+    .bm-muted {
+      color: var(--text);
+    }
   }
 }
 
@@ -1753,6 +1916,63 @@ textarea {
 .bm-bd-actions .bm-button {
   min-width: 34px;
   min-height: 34px;
+}
+
+.bm-bd-folder-row {
+  flex-wrap: wrap;
+}
+
+.bm-folder-toggle {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+
+  &:hover {
+    background: var(--surface-2);
+  }
+
+  &[aria-expanded='true'] bm-icon {
+    transform: rotate(90deg);
+  }
+}
+
+.bm-folder-name {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-weight: 600;
+}
+
+.bm-bd-move {
+  width: 112px;
+  min-width: 0;
+  max-width: 26vw;
+}
+
+@media (max-width: 600px) {
+  .bm-bd-item {
+    flex-wrap: wrap;
+  }
+
+  .bm-board-open {
+    min-width: 0;
+    flex: 1;
+  }
+
+  .bm-bd-actions {
+    margin-inline-start: auto;
+  }
 }
 
 .bm-bd-rename {
@@ -1948,15 +2168,18 @@ textarea {
 // toasts
 .bm-toasts {
   position: fixed;
-  left: 50%;
-  bottom: 16px;
-  transform: translateX(-50%);
+  left: calc(var(--bm-visual-left, 0px) + max(12px, env(safe-area-inset-left)));
+  right: calc(var(--bm-visual-right, 0px) + max(12px, env(safe-area-inset-right)));
+  bottom: calc(var(--bm-visual-bottom, 0px) + max(16px, env(safe-area-inset-bottom)));
   display: flex;
   flex-direction: column;
   gap: 8px;
-  max-width: 50vw;
+  max-width: 560px;
+  max-height: calc(var(--bm-visual-height, 100dvh) - 32px);
+  margin-inline: auto;
+  overflow-y: auto;
   z-index: 1001;
-  pointer-events: none;
+  pointer-events: auto;
 }
 
 .bm-toast {
@@ -1967,6 +2190,17 @@ textarea {
   max-width: 100%;
   overflow-wrap: anywhere;
   pointer-events: auto;
+
+  > span {
+    flex: 1;
+    min-width: 0;
+    max-height: min(calc(var(--bm-visual-height, 100dvh) * 0.4), 240px);
+    overflow-y: auto;
+  }
+
+  > button {
+    flex: none;
+  }
 
   &.error {
     border-color: var(--danger);

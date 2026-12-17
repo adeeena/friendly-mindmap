@@ -111,11 +111,16 @@ describe('structural commands', () => {
     const { doc, ids } = build();
     const next = produce(doc, (d) => {
       addLink(d, ids['B'], ids['A1x']);
+      d.references = {
+        removed: { id: 'removed', from: ids['A1x'], boardId: 'other', nodeId: 'target' },
+        kept: { id: 'kept', from: ids['B'], boardId: 'other', nodeId: 'target' },
+      };
       deleteSubtrees(d, [ids['A1']]);
     });
     expect(next.nodes[ids['A1']]).toBeUndefined();
     expect(next.nodes[ids['A1x']]).toBeUndefined();
     expect(Object.keys(next.links)).toHaveLength(0);
+    expect(Object.keys(next.references!)).toEqual(['kept']);
     expect(childrenOf(next, ids['A'])).toEqual([ids['A2']]);
   });
 });

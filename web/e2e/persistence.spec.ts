@@ -61,6 +61,25 @@ test('boards keep their own content and layout settings', async ({ page }) => {
   await expect(page.getByRole('button', { name: 'Layout direction: vertical' })).toBeVisible();
 });
 
+test('boards are listed alphabetically without presenting camera saves as edit dates', async ({ page }) => {
+  await openApp(page);
+  for (const name of ['Zulu', 'Alpha']) {
+    await page.getByRole('button', { name: /^Open boards\./ }).click();
+    const dialog = page.getByRole('dialog', { name: 'Boards' });
+    await dialog.getByLabel('New board name').fill(name);
+    await dialog.getByRole('button', { name: 'Create' }).click();
+  }
+  await page.getByRole('button', { name: /^Open boards\./ }).click();
+  const dialog = page.getByRole('dialog', { name: 'Boards' });
+  await expect(dialog.locator('.bm-board-title')).toHaveText(['Alpha', 'Untitled board', 'Zulu']);
+  const alpha = dialog.getByRole('button', { name: /^Alpha Last edit:/ });
+  const before = await alpha.locator('.bm-muted').innerText();
+  await dialog.getByRole('button', { name: 'Close' }).click();
+  await page.getByRole('button', { name: 'Zoom in' }).click();
+  await page.getByRole('button', { name: /^Open boards\./ }).click();
+  await expect(dialog.getByRole('button', { name: /^Alpha Last edit:/ }).locator('.bm-muted')).toHaveText(before);
+});
+
 test('deleting a board asks for confirmation', async ({ page }) => {
   await openApp(page);
   await page.getByRole('button', { name: /^Open boards\./ }).click();

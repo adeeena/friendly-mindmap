@@ -1,4 +1,3 @@
-import { childrenOf } from '../core/commands';
 import { BoardDoc, NodeId } from '../core/model';
 import { richToPlain } from '../core/rich-text';
 
@@ -7,22 +6,13 @@ export interface ChecklistData {
   items: { text: string; checked: boolean }[];
 }
 
-/** Items of a checklist node, or the direct children of a todo node. */
+/** Items of a checklist node. */
 export function checklistOf(doc: BoardDoc, id: NodeId): ChecklistData | null {
   const node = doc.nodes[id];
   if (!node) return null;
-  const title = richToPlain(node.text).replace(/\s+/g, ' ').trim() || (node.kind === 'checklist' ? 'Checklist' : 'Todo');
+  const title = richToPlain(node.text).replace(/\s+/g, ' ').trim() || 'Checklist';
   if (node.kind === 'checklist') {
     return { title, items: (node.items ?? []).map((i) => ({ text: i.text, checked: i.checked })) };
-  }
-  if (node.todo) {
-    return {
-      title,
-      items: childrenOf(doc, id).map((c) => ({
-        text: richToPlain(doc.nodes[c].text).replace(/\s+/g, ' ').trim(),
-        checked: !!doc.nodes[c].checked,
-      })),
-    };
   }
   return null;
 }

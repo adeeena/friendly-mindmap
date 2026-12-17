@@ -3,7 +3,187 @@ import { MOD, addRoot, node, nodes, openApp, rect } from './helpers';
 
 test.beforeEach(async ({ page }) => openApp(page));
 
+test('settings tab navigation follows the responsive layout', async ({ page }) => {
+  for (const [width, orientation, forward] of [[375, 'horizontal', 'ArrowRight'], [900, 'vertical', 'ArrowDown']] as const) {
+    await page.setViewportSize({ width, height: 700 });
+    await page.getByRole('button', { name: 'Settings', exact: true }).click();
+    const dialog = page.getByRole('dialog', { name: 'Settings' });
+    const tabs = dialog.getByRole('tablist');
+    await expect(tabs).toHaveAttribute('aria-orientation', orientation);
+    const appearance = tabs.getByRole('tab', { name: 'Appearance' });
+    await appearance.focus();
+    await appearance.press(forward);
+    await expect(tabs.getByRole('tab', { name: 'Language' })).toBeFocused();
+    await expect(tabs.getByRole('tab', { name: 'Language' })).toHaveAttribute('aria-selected', 'true');
+    await page.keyboard.press('Escape');
+  }
+});
+
+test('dialogs stay usable when the visual viewport shrinks', async ({ page }) => {
+  await page.setViewportSize({ width: 375, height: 700 });
+  await page.getByRole('button', { name: 'Settings', exact: true }).click();
+  const dialog = page.getByRole('dialog', { name: 'Settings' });
+  await page.evaluate(() => {
+    Object.defineProperty(window.visualViewport!, 'height', { configurable: true, value: 250 });
+    Object.defineProperty(window.visualViewport!, 'width', { configurable: true, value: 330 });
+    Object.defineProperty(window.visualViewport!, 'offsetTop', { configurable: true, value: 20 });
+    Object.defineProperty(window.visualViewport!, 'offsetLeft', { configurable: true, value: 20 });
+    window.visualViewport!.dispatchEvent(new Event('resize'));
+  });
+  const fits = async (target: typeof dialog) => {
+    const box = (await target.boundingBox())!;
+    return box.x >= 20 && box.x + box.width <= 350 && box.y >= 20 && box.y + box.height <= 270;
+  };
+  await expect.poll(() => fits(dialog)).toBe(true);
+  await dialog.getByRole('tab', { name: 'Language' }).click();
+  await expect(dialog.getByRole('radio').first()).toBeVisible();
+  await dialog.getByRole('button', { name: 'Close' }).click();
+  await expect(dialog).toBeHidden();
+  await page.getByRole('button', { name: 'Log in', exact: true }).click();
+  const login = page.getByRole('dialog', { name: 'Log in' });
+  await expect.poll(() => fits(login)).toBe(true);
+  await login.getByLabel('Username', { exact: true }).fill('test');
+  await login.getByLabel('Password', { exact: true }).fill('test-only');
+  await expect(login.getByRole('button', { name: 'Log in', exact: true })).toBeEnabled();
+  await page.keyboard.press('Escape');
+});
+
+test('toolbars stay reachable above a reduced visual viewport', async ({ page }) => {
+  await page.setViewportSize({ width: 375, height: 700 });
+  await addRoot(page, 150, 200, 'Selected');
+  await page.evaluate(() => {
+    Object.defineProperty(window.visualViewport!, 'height', { configurable: true, value: 250 });
+    window.visualViewport!.dispatchEvent(new Event('resize'));
+  });
+  for (const selector of ['bm-toolbar', '.bm-corner-right', 'bm-context-toolbar', '.bm-emoji-bar']) {
+    await expect.poll(async () => {
+      const box = await page.locator(selector).boundingBox();
+      return !!box && box.y >= 0 && box.y + box.height <= 250;
+    }).toBe(true);
+  }
+  await page.getByRole('button', { name: 'Fit to screen' }).click({ trial: true });
+  const tool = page.getByRole('toolbar', { name: 'Editor tools' }).getByRole('button', { name: 'Command palette' });
+  await tool.scrollIntoViewIfNeeded();
+  await tool.click({ trial: true });
+});
+
+test('editor controls follow an offset visual viewport', async ({ page }) => {
+  test.setTimeout(120_000);
+  await page.setViewportSize({ width: 390, height: 700 });
+  await addRoot(page, 180, 200, 'Selected');
+  await page.evaluate(() => {
+    const shell = document.querySelector<HTMLElement>('.bm-shell')!;
+    for (const [side, value] of Object.entries({ top: 20, right: 12, bottom: 20, left: 16 })) {
+      shell.style.setProperty(`--bm-safe-${side}`, `${value}px`);
+    }
+    Object.defineProperty(window.visualViewport!, 'height', { configurable: true, value: 300 });
+    Object.defineProperty(window.visualViewport!, 'width', { configurable: true, value: 270 });
+    Object.defineProperty(window.visualViewport!, 'offsetTop', { configurable: true, value: 100 });
+    Object.defineProperty(window.visualViewport!, 'offsetLeft', { configurable: true, value: 80 });
+    window.visualViewport!.dispatchEvent(new Event('resize'));
+  });
+  for (const selector of ['bm-toolbar', '.bm-account-corner', '.bm-corner-right', 'bm-context-toolbar', '.bm-emoji-bar']) {
+    await expect.poll(async () => {
+      const box = await page.locator(selector).boundingBox();
+      return !!box && box.x >= 96 && box.x + box.width <= 338 && box.y >= 120 && box.y + box.height <= 380;
+    }, { message: `${selector} must fit the visual viewport` }).toBe(true);
+  }
+  for (const selector of ['bm-toolbar', '.bm-corner-right', 'bm-context-toolbar', '.bm-emoji-bar']) {
+    const buttons = page.locator(selector).getByRole('button');
+    for (let i = 0; i < await buttons.count(); i++) {
+      const button = buttons.nth(i);
+      if (await button.isDisabled()) continue;
+      await button.scrollIntoViewIfNeeded();
+      await button.click({ trial: true });
+    }
+  }
+  await page.getByRole('button', { name: 'More emoji' }).click();
+  const picker = page.getByRole('dialog', { name: 'Emoji picker' });
+  await expect.poll(async () => {
+    const box = await picker.boundingBox();
+    return !!box && box.x >= 96 && box.x + box.width <= 338 && box.y >= 120 && box.y + box.height <= 380;
+  }).toBe(true);
+});
+
+test('anchored menus fit an offset visual viewport', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 700 });
+  await addRoot(page, 180, 200, 'Selected');
+  await page.evaluate(() => {
+    const shell = document.querySelector<HTMLElement>('.bm-shell')!;
+    for (const [side, value] of Object.entries({ top: 20, right: 12, bottom: 20, left: 16 })) {
+      shell.style.setProperty(`--bm-safe-${side}`, `${value}px`);
+    }
+    Object.defineProperty(window.visualViewport!, 'height', { configurable: true, value: 300 });
+    Object.defineProperty(window.visualViewport!, 'width', { configurable: true, value: 270 });
+    Object.defineProperty(window.visualViewport!, 'offsetTop', { configurable: true, value: 100 });
+    Object.defineProperty(window.visualViewport!, 'offsetLeft', { configurable: true, value: 80 });
+    window.visualViewport!.dispatchEvent(new Event('resize'));
+  });
+  const color = page.getByRole('toolbar', { name: 'Selection' }).getByRole('button', { name: 'Color', exact: true });
+  await color.scrollIntoViewIfNeeded();
+  await color.click();
+  const menu = page.getByRole('menu', { name: 'Colors' });
+  await expect.poll(async () => {
+    const box = await menu.boundingBox();
+    return !!box && box.x >= 96 && box.x + box.width <= 338 && box.y >= 120 && box.y + box.height <= 380;
+  }).toBe(true);
+  const swatch = menu.getByRole('menuitemradio').first();
+  await swatch.scrollIntoViewIfNeeded();
+  await swatch.click({ trial: true });
+  await page.evaluate(() => {
+    for (const key of ['height', 'width', 'offsetTop', 'offsetLeft']) Reflect.deleteProperty(window.visualViewport!, key);
+    window.visualViewport!.dispatchEvent(new Event('resize'));
+  });
+  const pane = page.locator('.cdk-overlay-connected-position-bounding-box .cdk-overlay-pane');
+  await expect.poll(() => pane.evaluate((el: HTMLElement) => {
+    const [, y = '0'] = el.style.translate.split(' ');
+    return Math.abs(Number.parseFloat(y) || 0);
+  })).toBeLessThan(20);
+});
+
 const SETTINGS_KEY = 'friendly-mindmap.settings';
+
+for (const width of [375, 768]) {
+  test(`attachment controls are usable at ${width}px`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 800 });
+    await addRoot(page, 180, 300, 'Files');
+    await page.getByRole('toolbar', { name: 'Selection' }).getByRole('button', { name: 'Notes and attachments' }).click();
+    const panel = page.getByRole('complementary', { name: /Notes/ });
+    const name = `${'longfilename'.repeat(7)}.txt`;
+    await panel.locator('input[type=file]').setInputFiles({ name, mimeType: 'text/plain', buffer: Buffer.from('file') });
+    const card = panel.locator('.bm-att');
+    const filename = card.locator('.bm-att-name');
+    await expect(filename).toHaveText(name);
+    const fits = await filename.evaluate((el) => el.scrollWidth <= el.clientWidth && el.scrollHeight <= el.clientHeight);
+    expect(fits).toBe(true);
+    for (const action of ['Open', 'Download', 'Remove']) {
+      const button = card.getByRole('button', { name: `${action} ${name}` });
+      await button.scrollIntoViewIfNeeded();
+      await button.click({ trial: true });
+      const box = await button.boundingBox();
+      expect(box!.width).toBeGreaterThanOrEqual(44);
+      expect(box!.height).toBeGreaterThanOrEqual(44);
+    }
+    const remove = card.getByRole('button', { name: `Remove ${name}` });
+    await remove.focus();
+    await remove.press('Enter');
+    await expect(card).toHaveCount(0);
+  });
+
+  test(`selection toolbar actions remain reachable at ${width}px`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 800 });
+    await addRoot(page, 180, 300, 'Selected');
+    const toolbar = page.getByRole('toolbar', { name: 'Selection' });
+    const buttons = toolbar.getByRole('button');
+    for (let i = 0; i < await buttons.count(); i++) {
+      const button = buttons.nth(i);
+      await button.scrollIntoViewIfNeeded();
+      await button.click({ trial: true, timeout: 3000 });
+    }
+    await toolbar.getByRole('button', { name: 'Notes and attachments' }).click();
+    await expect(page.getByRole('complementary', { name: /Notes/ })).toBeVisible();
+  });
+}
 
 test('uses the self-hosted Fira Sans font throughout the app', async ({ page }) => {
   const fontState = await page.evaluate(async () => {
@@ -56,6 +236,56 @@ test('update reload action stays clickable beside the account controls', async (
     return Boolean(document.elementFromPoint(x, y)?.closest('.bm-account-corner button'));
   }, { x: accountBox!.x + accountBox!.width / 2, y: accountBox!.y + accountBox!.height / 2 });
   expect(accountReceivesPointer).toBe(true);
+});
+
+test('long actionable banners remain reachable in a reduced visual viewport', async ({ page }) => {
+  test.setTimeout(120_000);
+  await page.setViewportSize({ width: 320, height: 600 });
+  await addRoot(page, 180, 200, 'Selected');
+  await page.evaluate(() => {
+    Object.defineProperty(window.visualViewport!, 'height', { configurable: true, value: 240 });
+    Object.defineProperty(window.visualViewport!, 'width', { configurable: true, value: 270 });
+    Object.defineProperty(window.visualViewport!, 'offsetTop', { configurable: true, value: 20 });
+    Object.defineProperty(window.visualViewport!, 'offsetLeft', { configurable: true, value: 20 });
+    window.visualViewport!.dispatchEvent(new Event('resize'));
+    const banners = document.createElement('div');
+    banners.className = 'bm-banners';
+    const banner = document.createElement('div');
+    banner.className = 'bm-banner';
+    const text = document.createElement('span');
+    text.textContent = 'Eine sehr lange Benachrichtigung '.repeat(30);
+    const button = document.createElement('button');
+    button.className = 'bm-button';
+    button.textContent = 'Retry banner';
+    banner.append(text, button);
+    banners.append(banner);
+    document.querySelector('.bm-main')!.prepend(banners);
+  });
+  const banners = page.locator('.bm-banners');
+  await expect.poll(async () => {
+    const box = (await banners.boundingBox())!;
+    return box.x >= 20 && box.x + box.width <= 290 && box.y >= 20 && box.y + box.height <= 260;
+  }).toBe(true);
+  const button = banners.getByRole('button', { name: 'Retry banner' });
+  await button.scrollIntoViewIfNeeded();
+  await button.click({ trial: true });
+  const box = (await button.boundingBox())!;
+  expect(box.x).toBeGreaterThanOrEqual(20);
+  expect(box.x + box.width).toBeLessThanOrEqual(290);
+  expect(box.y).toBeGreaterThanOrEqual(20);
+  expect(box.y + box.height).toBeLessThanOrEqual(260);
+  const selection = page.getByRole('toolbar', { name: 'Selection' });
+  await expect.poll(async () => {
+    const bounds = await selection.boundingBox();
+    return !!bounds && bounds.y >= 20 && bounds.y + bounds.height <= 260;
+  }).toBe(true);
+  const action = selection.getByRole('button', { name: 'Notes and attachments' });
+  await action.scrollIntoViewIfNeeded();
+  await action.click({ trial: true });
+  const emoji = page.getByRole('toolbar', { name: 'Quick emoji' });
+  const emojiBounds = (await emoji.boundingBox())!;
+  expect(emojiBounds.y).toBeGreaterThanOrEqual(20);
+  expect(emojiBounds.y + emojiBounds.height).toBeLessThanOrEqual(260);
 });
 
 /** Parent -> Child (created with Tab), parent at the top-left of the canvas. */

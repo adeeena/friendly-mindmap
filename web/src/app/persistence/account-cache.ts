@@ -1,13 +1,14 @@
 import { DBSchema, IDBPDatabase, openDB } from 'idb';
 import { AttachmentRole } from '../../../../shared/attachment-policy';
-import { AttachmentMeta, BoardSummary, SCHEMA_VERSION } from '../core/model';
+import { AttachmentMeta, BoardDoc, BoardSummary, ChecklistItem, SCHEMA_VERSION } from '../core/model';
 import { NewerSchemaError } from './migrations';
 import { migrateBoard } from './migrations';
 import { canonicalJson } from '../../../../shared/canonical-json';
+import { BoardValidationError, validateBoardDoc } from '../../../../shared/validate';
 import type { RemoteBoard } from './cloud-board-client';
 import {
-  AttachmentWriteContext, BoardRecord, BoardRepository, BoardSaveResult, RevisionConflictError,
-  WorkspaceIdentity, assertAttachmentWrite,
+  AttachmentWriteContext, BoardAttachmentCopy, BoardBatchWrite, BoardRecord, BoardRepository, BoardSaveResult, RevisionConflictError,
+  WorkspaceIdentity, assertAttachmentWrite, boardSummary, schemaWriteError,
 } from './board-repository';
 
 export const ACCOUNT_CHUNK_BYTES = 1024 * 1024;
@@ -76,6 +77,281 @@ function nextOutboxId(value: unknown): number {
   const next = (typeof value === 'number' ? value : 0) + 1;
   if (!Number.isSafeInteger(next)) throw new Error('Outbox sequence capacity exceeded');
   return next;
+}
+
+function mergeChecklistItems(
+  nodeId: string,
+  base: ChecklistItem[] | undefined, local: ChecklistItem[] | undefined, remote: ChecklistItem[] | undefined,
+  localStamps: Record<string, { timestamp: number; writerId: string }>,
+  remoteStamps: Record<string, { timestamp: number; writerId: string }>, conflicts: string[],
+): ChecklistItem[] | null {
+  if (!base || !local || !remote) return null;
+  const ids = mergeChildInsertions(base.map((item) => item.id), local.map((item) => item.id), remote.map((item) => item.id));
+  if (!ids) return null;
+  const original = new Map(base.map((item) => [item.id, item]));
+  const localItems = new Map(local.map((item) => [item.id, item]));
+  const remoteItems = new Map(remote.map((item) => [item.id, item]));
+  const result: ChecklistItem[] = [];
+  for (const id of ids) {
+    const before = original.get(id);
+    const mine = localItems.get(id);
+    const theirs = remoteItems.get(id);
+    if (!before) {
+      if (mine && theirs) return null;
+      if (mine || theirs) result.push((mine ?? theirs)!);
+      continue;
+    }
+    if (!mine || !theirs) return null;
+    const text = mine.text !== before.text && theirs.text !== before.text && mine.text !== theirs.text
+      ? resolveValue(`checklist/${nodeId}/${id}/text`, mine.text, theirs.text, localStamps, remoteStamps, conflicts) : mine.text !== before.text ? mine.text : theirs.text;
+    const checked = mine.checked !== before.checked && theirs.checked !== before.checked && mine.checked !== theirs.checked
+      ? resolveValue(`checklist/${nodeId}/${id}/checked`, mine.checked, theirs.checked, localStamps, remoteStamps, conflicts) : mine.checked !== before.checked ? mine.checked : theirs.checked;
+    result.push({
+      id: before.id,
+      text,
+      checked,
+    });
+  }
+  return result;
+}
+
+function compareStamp(a: { timestamp: number; writerId: string } | undefined, b: { timestamp: number; writerId: string } | undefined): number {
+  return (a?.timestamp ?? 0) - (b?.timestamp ?? 0) || (a?.writerId ?? '').localeCompare(b?.writerId ?? '', 'en');
+}
+
+function resolveValue<T>(
+  key: string, local: T, remote: T,
+  localStamps: Record<string, { timestamp: number; writerId: string }>,
+  remoteStamps: Record<string, { timestamp: number; writerId: string }>, conflicts: string[],
+): T {
+  conflicts.push(key);
+  const order = compareStamp(localStamps[key], remoteStamps[key]);
+  if (order) return order > 0 ? local : remote;
+  const mine = canonicalJson(local) ?? '';
+  const theirs = canonicalJson(remote) ?? '';
+  return mine > theirs ? local : remote;
+}
+
+function mergeEditStamps(
+  base: Record<string, { timestamp: number; writerId: string }>,
+  local: Record<string, { timestamp: number; writerId: string }>,
+  remote: Record<string, { timestamp: number; writerId: string }>,
+): Record<string, { timestamp: number; writerId: string }> {
+  const result: Record<string, { timestamp: number; writerId: string }> = Object.create(null);
+  for (const key of new Set([...Object.keys(base), ...Object.keys(local), ...Object.keys(remote)])) {
+    const candidates = [base[key], local[key], remote[key]].filter((stamp): stamp is { timestamp: number; writerId: string } => !!stamp);
+    result[key] = candidates.reduce((winner, candidate) => compareStamp(candidate, winner) > 0 ? candidate : winner);
+  }
+  return result;
+}
+
+function mergeAttachmentAdditions(
+  base: AttachmentMeta[] | undefined, local: AttachmentMeta[] | undefined, remote: AttachmentMeta[] | undefined,
+  role: AttachmentRole,
+): AttachmentMeta[] | null {
+  const original = base ?? [];
+  const mine = local ?? [];
+  const theirs = remote ?? [];
+  if (canonicalJson(mine.slice(0, original.length)) !== canonicalJson(original) ||
+      canonicalJson(theirs.slice(0, original.length)) !== canonicalJson(original)) return null;
+  const entries = new Map(original.map((attachment) => [attachment.id, attachment]));
+  if (entries.size !== original.length) return null;
+  const additions = new Map<string, AttachmentMeta>();
+  for (const attachment of [...mine.slice(original.length), ...theirs.slice(original.length)]) {
+    if (entries.has(attachment.id)) return null;
+    if (additions.has(attachment.id)) return null;
+    additions.set(attachment.id, attachment);
+  }
+  const merged = [...original, ...[...additions.values()].sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0)];
+  if (role !== 'admin' && merged.length > 1) return null;
+  return merged;
+}
+
+function mergeChildInsertions(base: string[] | undefined, local: string[] | undefined, remote: string[] | undefined): string[] | null {
+  const original = base ?? [];
+  if (!local || !remote || new Set(original).size !== original.length) return null;
+  const baseIds = new Set(original);
+  const split = (items: string[]): string[][] | null => {
+    const groups: string[][] = [[]];
+    const seen = new Set<string>();
+    let position = 0;
+    for (const id of items) {
+      if (seen.has(id)) return null;
+      seen.add(id);
+      if (baseIds.has(id)) {
+        if (id !== original[position++]) return null;
+        groups.push([]);
+      } else groups[position]!.push(id);
+    }
+    return position === original.length ? groups : null;
+  };
+  const mine = split(local);
+  const theirs = split(remote);
+  if (!mine || !theirs) return null;
+  const localAdditions = new Set(mine.flat());
+  if (theirs.some((group) => group.some((id) => localAdditions.has(id)))) return null;
+  const result: string[] = [];
+  for (let i = 0; i <= original.length; i++) {
+    const a = mine[i]!;
+    const b = theirs[i]!;
+    if (a.length && b.length && b[0]! < a[0]!) result.push(...b, ...a);
+    else result.push(...a, ...b);
+    if (i < original.length) result.push(original[i]!);
+  }
+  return result;
+}
+
+function mergeStampedRecord<T>(
+  prefix: string, base: Record<string, T>, local: Record<string, T>, remote: Record<string, T>,
+  localStamps: Record<string, { timestamp: number; writerId: string }>,
+  remoteStamps: Record<string, { timestamp: number; writerId: string }>, conflicts: string[],
+): Record<string, T> {
+  const result: Record<string, T> = Object.create(null);
+  for (const id of new Set([...Object.keys(base), ...Object.keys(local), ...Object.keys(remote)])) {
+    const before = canonicalJson(base[id]);
+    const mine = canonicalJson(local[id]);
+    const theirs = canonicalJson(remote[id]);
+    const value = mine !== before && theirs !== before && mine !== theirs
+      ? resolveValue(`${prefix}/${id}`, local[id], remote[id], localStamps, remoteStamps, conflicts)
+      : mine !== before ? local[id] : remote[id];
+    if (value !== undefined) result[id] = value;
+  }
+  return result;
+}
+
+function mergeIndependentChanges(
+  base: BoardDoc, local: BoardDoc, remote: BoardDoc, role: AttachmentRole,
+): { doc: BoardDoc; conflicts: string[] } | null {
+  const { nodes: baseNodes, children: baseChildren, settings: baseSettings, tags: baseTags,
+    links: baseLinks, references: baseReferences, editStamps: baseStamps, name: baseName, contentEditedAt: _baseTime, ...baseRest } = base;
+  const { nodes: localNodes, children: localChildren, settings: localSettings, tags: localTags,
+    links: localLinks, references: localReferences, editStamps: localStamps, name: localName, contentEditedAt: localTime, ...localRest } = local;
+  const { nodes: remoteNodes, children: remoteChildren, settings: remoteSettings, tags: remoteTags,
+    links: remoteLinks, references: remoteReferences, editStamps: remoteStamps, name: remoteName, contentEditedAt: remoteTime, ...remoteRest } = remote;
+  if (canonicalJson(baseRest) !== canonicalJson(localRest) || canonicalJson(baseRest) !== canonicalJson(remoteRest)) return null;
+  const mergedStamps = mergeEditStamps(baseStamps ?? {}, localStamps ?? {}, remoteStamps ?? {});
+  const conflicts: string[] = [];
+  const name = localName !== baseName && remoteName !== baseName && localName !== remoteName
+    ? resolveValue('board/name', localName, remoteName, localStamps ?? {}, remoteStamps ?? {}, conflicts)
+    : localName !== baseName ? localName : remoteName;
+  const tags = mergeStampedRecord('tags', baseTags, localTags, remoteTags, localStamps ?? {}, remoteStamps ?? {}, conflicts);
+  const links = mergeStampedRecord('links', baseLinks, localLinks, remoteLinks, localStamps ?? {}, remoteStamps ?? {}, conflicts);
+  const references = mergeStampedRecord('references', baseReferences ?? {}, localReferences ?? {}, remoteReferences ?? {},
+    localStamps ?? {}, remoteStamps ?? {}, conflicts);
+  const settings = { ...remoteSettings };
+  for (const key of ['snap', 'autoAlign', 'direction', 'minimap'] as const) {
+    const before = baseSettings[key];
+    const mine = localSettings[key];
+    const theirs = remoteSettings[key];
+    const value = mine !== before && theirs !== before && mine !== theirs
+      ? resolveValue(`settings/${key}`, mine, theirs, localStamps ?? {}, remoteStamps ?? {}, conflicts)
+      : mine !== before ? mine : theirs;
+    Object.assign(settings, { [key]: value });
+  }
+  const ids = new Set([...Object.keys(baseNodes), ...Object.keys(localNodes), ...Object.keys(remoteNodes)]);
+  const presence = new Map<string, 'keep' | 'delete'>();
+  const latestNodeEditStamp = (nodeId: string, stamps: Record<string, { timestamp: number; writerId: string }>) =>
+    Object.entries(stamps).filter(([key]) =>
+      (key.startsWith(`node/${nodeId}/`) && !key.endsWith('/$created') && !key.endsWith('/$deleted')) ||
+      key.startsWith(`checklist/${nodeId}/`),
+    ).map(([, stamp]) => stamp).sort(compareStamp).pop();
+  for (const id of ids) {
+    const before = baseNodes[id];
+    const mine = localNodes[id];
+    const theirs = remoteNodes[id];
+    const present = mine ?? theirs;
+    if (!before || !present || !!mine === !!theirs || canonicalJson(present) === canonicalJson(before)) continue;
+    const deletedLocally = !mine;
+    const deletionStamp = (deletedLocally ? localStamps : remoteStamps)?.[`node/${id}/$deleted`];
+    const editStamp = latestNodeEditStamp(id, deletedLocally ? remoteStamps ?? {} : localStamps ?? {});
+    presence.set(id, compareStamp(editStamp, deletionStamp) > 0 ? 'keep' : 'delete');
+    conflicts.push(`node/${id}/$presence`);
+  }
+  const attachmentIds = (nodes: BoardDoc['nodes']) => new Set(
+    Object.values(nodes).flatMap((node) => (node.attachments ?? []).map((attachment) => attachment.id)),
+  );
+  const originalAttachments = attachmentIds(baseNodes);
+  const localAttachments = attachmentIds(localNodes);
+  const remoteAttachments = attachmentIds(remoteNodes);
+  for (const id of localAttachments) {
+    if (!originalAttachments.has(id) && remoteAttachments.has(id)) return null;
+  }
+  const children: BoardDoc['children'] = Object.create(null);
+  for (const id of new Set([...Object.keys(baseChildren), ...Object.keys(localChildren), ...Object.keys(remoteChildren)])) {
+    const filterDeleted = (items: string[] | undefined) => (items ?? []).filter((child) => presence.get(child) !== 'delete');
+    const baseItems = filterDeleted(baseChildren[id]).filter((child) => !presence.has(child));
+    const localItems = filterDeleted(localChildren[id]);
+    const remoteItems = filterDeleted(remoteChildren[id]);
+    const value = mergeChildInsertions(baseItems, localItems, remoteItems);
+    if (value === null) return null;
+    if (value !== undefined) children[id] = value;
+  }
+  const nodes: BoardDoc['nodes'] = Object.create(null);
+  for (const id of ids) {
+    const before = baseNodes[id];
+    const mine = localNodes[id];
+    const theirs = remoteNodes[id];
+    if (!before) {
+      if (mine && theirs) return null;
+      if (mine || theirs) nodes[id] = (mine ?? theirs)!;
+      continue;
+    }
+    if (presence.has(id)) {
+      if (presence.get(id) === 'keep') nodes[id] = (mine ?? theirs)!;
+      continue;
+    }
+    if (!mine || !theirs) {
+      if (mine && canonicalJson(mine) !== canonicalJson(before)) return null;
+      if (theirs && canonicalJson(theirs) !== canonicalJson(before)) return null;
+      continue;
+    }
+    if (before.kind !== mine.kind || before.kind !== theirs.kind) return null;
+    const result: Record<string, unknown> = { ...theirs };
+    const fields = new Set([...Object.keys(before), ...Object.keys(mine), ...Object.keys(theirs)]);
+    for (const field of fields) {
+      const baseValue = Reflect.get(before, field);
+      const localValue = Reflect.get(mine, field);
+      const remoteValue = Reflect.get(theirs, field);
+      const localChanged = canonicalJson(baseValue) !== canonicalJson(localValue);
+      const remoteChanged = canonicalJson(baseValue) !== canonicalJson(remoteValue);
+      if (localChanged && remoteChanged && field === 'attachments') {
+        const attachments = mergeAttachmentAdditions(before.attachments, mine.attachments, theirs.attachments, role);
+        if (!attachments) return null;
+        result[field] = attachments;
+        continue;
+      }
+      if (localChanged && remoteChanged && canonicalJson(localValue) !== canonicalJson(remoteValue)) {
+        const merged = field === 'items' ? mergeChecklistItems(id, before.items, mine.items, theirs.items, localStamps ?? {}, remoteStamps ?? {}, conflicts)
+          : null;
+        if (field === 'items' && merged) result[field] = merged;
+        else if (field === 'text' || field === 'note' || field === 'color' || field === 'emoji' ||
+          field === 'shape' || field === 'tags' || field === 'tagsMode' || field === 'edgeStyle' ||
+          field === 'collapsed' || field === 'layoutOffset' || field === 'x' || field === 'y') {
+          result[field] = resolveValue(`node/${id}/${field}`, localValue, remoteValue,
+            localStamps ?? {}, remoteStamps ?? {}, conflicts);
+        } else return null;
+        continue;
+      }
+      if (localChanged) {
+        if (localValue === undefined) delete result[field];
+        else result[field] = localValue;
+      }
+    }
+    nodes[id] = { ...theirs, ...result };
+    for (const field of Object.keys(theirs)) {
+      if (!(field in result)) Reflect.deleteProperty(nodes[id], field);
+    }
+  }
+  const times = [localTime, remoteTime].filter((time): time is number => time !== undefined);
+  const merged = { ...remote, name, nodes, children, settings, tags, links, editStamps: mergedStamps,
+    ...(baseReferences || localReferences || remoteReferences ? { references } : {}),
+    ...(times.length ? { contentEditedAt: Math.max(...times) } : {}) };
+  try {
+    return canonicalJson(validateBoardDoc(merged)) === canonicalJson(merged) ? { doc: merged, conflicts } : null;
+  } catch (error) {
+    if (error instanceof BoardValidationError) return null;
+    throw error;
+  }
 }
 
 async function write<T>(tx: { abort(): void; done: Promise<unknown> }, action: () => Promise<T>): Promise<T> {
@@ -155,7 +431,7 @@ export class AccountBoardCache implements BoardRepository {
 
   async list(): Promise<BoardSummary[]> {
     return (await (await this.db()).getAll('boards')).filter((b) => !b.deleted)
-      .map((b) => ({ id: b.id, name: b.name, updatedAt: b.updatedAt })).sort((a, b) => b.updatedAt - a.updatedAt);
+      .map(boardSummary).sort((a, b) => b.updatedAt - a.updatedAt);
   }
 
   async load(id: string): Promise<CachedBoard | null> {
@@ -172,8 +448,8 @@ export class AccountBoardCache implements BoardRepository {
     const tx = (await this.db()).transaction(['boards', 'outbox', 'meta'], 'readwrite');
     const result = await write(tx, async (): Promise<BoardSaveResult> => {
       const current = await tx.objectStore('boards').get(record.id);
-      if (current && current.schemaVersion > SCHEMA_VERSION) throw new NewerSchemaError(current.schemaVersion);
-      if (record.schemaVersion > SCHEMA_VERSION) throw new NewerSchemaError(record.schemaVersion);
+      const schemaError = schemaWriteError(record, current);
+      if (schemaError) throw schemaError;
       if (current && (current.deleted || expectedRevision === null || current.revision !== expectedRevision)) {
         throw new RevisionConflictError(current.revision);
       }
@@ -198,6 +474,72 @@ export class AccountBoardCache implements BoardRepository {
     });
     this.changed();
     return result;
+  }
+
+  async saveBatch(
+    writes: readonly BoardBatchWrite[],
+    copies: readonly BoardAttachmentCopy[],
+  ): Promise<BoardSaveResult[]> {
+    const tx = (await this.db()).transaction(['boards', 'outbox', 'meta', 'attachments', 'chunks'], 'readwrite');
+    const results = await write(tx, async () => {
+      const ids = new Set<string>();
+      const prepared: { record: Omit<BoardRecord, 'revision'>; revision: number; current?: CachedBoard }[] = [];
+      for (const { record, expectedRevision } of writes) {
+        if (!UUID.test(record.id)) throw new Error('Cloud board identities must be UUIDs');
+        if (ids.has(record.id)) throw new Error('A board may only be saved once in a batch');
+        ids.add(record.id);
+        const current = await tx.objectStore('boards').get(record.id);
+        const schemaError = schemaWriteError(record, current);
+        if (schemaError) throw schemaError;
+        if (current && (current.deleted || expectedRevision === null || current.revision !== expectedRevision)) {
+          throw new RevisionConflictError(current.revision);
+        }
+        if (!current && expectedRevision !== null) throw new RevisionConflictError(0);
+        const revision = (current?.revision ?? 0) + 1;
+        if (!Number.isSafeInteger(revision)) throw new Error('Local revision capacity exceeded');
+        prepared.push({ record, revision, current });
+      }
+
+      for (const copy of copies) {
+        if (!ids.has(copy.boardId)) throw new Error('Copied files must belong to a board in the batch');
+        const attachments = tx.objectStore('attachments');
+        const source = await attachments.get([copy.sourceBoardId, copy.sourceId]);
+        if (!source?.complete) throw new OfflineAttachmentUnavailableError();
+        assertAttachmentWrite(this.attachmentRole, copy.meta, { size: source.meta.size }, copy.context);
+        if (await attachments.get([copy.boardId, copy.meta.id])) throw new Error('Attachment identity already exists');
+        for (let index = 0; index < source.chunkCount; index++) {
+          const chunk = await tx.objectStore('chunks').get([copy.sourceBoardId, copy.sourceId, index]);
+          if (!chunk) throw new OfflineAttachmentUnavailableError();
+          await tx.objectStore('chunks').add({ boardId: copy.boardId, attachmentId: copy.meta.id, index, data: chunk.data });
+        }
+        await attachments.add({
+          ...source, boardId: copy.boardId, id: copy.meta.id, nodeId: copy.context.nodeId, meta: copy.meta, serverReady: false,
+        });
+      }
+
+      const outbox = tx.objectStore('outbox');
+      const meta = tx.objectStore('meta');
+      const results: BoardSaveResult[] = [];
+      for (const { record, revision, current } of prepared) {
+        const id = nextOutboxId(await meta.get('outboxSequence'));
+        for (const operation of await outbox.index('byBoard').getAll(record.id)) {
+          if (operation.state === 'queued' && operation.kind === 'save') await outbox.delete(operation.id);
+        }
+        await tx.objectStore('boards').put({
+          ...record, revision, serverRevision: current?.serverRevision ?? null,
+          acknowledgedSequence: current?.acknowledgedSequence ?? 0, deleted: false, base: current?.base ?? null,
+        });
+        await outbox.put({
+          id, mutationId: crypto.randomUUID(), boardId: record.id, sequence: revision,
+          kind: 'save', state: 'queued', record,
+        });
+        await meta.put(id, 'outboxSequence');
+        results.push({ revision, localDurability: 'persistent', cloud: { status: 'pending' } });
+      }
+      return results;
+    });
+    this.changed();
+    return results;
   }
 
   async delete(id: string): Promise<void> {
@@ -335,6 +677,29 @@ export class AccountBoardCache implements BoardRepository {
     });
   }
 
+  async upgradeRejectedMutation(id: number): Promise<void> {
+    const tx = (await this.db()).transaction(['outbox', 'boards'], 'readwrite');
+    await write(tx, async () => {
+      const outbox = tx.objectStore('outbox');
+      const operation = await outbox.get(id);
+      if (!operation || operation.state !== 'sending' || operation.kind !== 'save' || !operation.record ||
+          operation.record.schemaVersion >= SCHEMA_VERSION) throw new PendingChangesError();
+      const board = await tx.objectStore('boards').get(operation.boardId);
+      if (!board) throw new Error('Rejected mutation has no board');
+      const migrated = migrateBoard(operation.record);
+      const { expectedRevision: _expected, ...queued } = operation;
+      await outbox.put({
+        ...queued, mutationId: crypto.randomUUID(), state: 'queued',
+        record: { ...operation.record, schemaVersion: migrated.schemaVersion, doc: migrated.doc, camera: migrated.camera },
+      });
+      if (board.schemaVersion < SCHEMA_VERSION) {
+        const current = migrateBoard(board);
+        await tx.objectStore('boards').put({ ...board, schemaVersion: current.schemaVersion, doc: current.doc, camera: current.camera });
+      }
+    });
+    this.changed();
+  }
+
   async cacheRemote(record: Omit<BoardRecord, 'revision'>, revision: string): Promise<void> {
     serverRevision(revision);
     const tx = (await this.db()).transaction(['boards', 'outbox'], 'readwrite');
@@ -376,11 +741,22 @@ export class AccountBoardCache implements BoardRepository {
       };
       let notice: CloudRecoveryNotice | undefined;
       let rebased: Omit<BoardRecord, 'revision'> | undefined;
+      let mergeResult: ReturnType<typeof mergeIndependentChanges> = null;
       if (current && pending.length && !(current.deleted && deleted)) {
         const cameraOnly = !current.deleted && current.base && !deleted &&
           canonicalJson(current.doc) === canonicalJson(current.base.doc);
         if (cameraOnly) rebased = { ...remoteRecord, camera: current.camera, updatedAt: Date.now() };
-        else {
+        if (!cameraOnly && !current.deleted && current.base && !deleted &&
+            current.base.schemaVersion <= SCHEMA_VERSION && remoteRecord.schemaVersion <= SCHEMA_VERSION) {
+          mergeResult = mergeIndependentChanges(
+            migrateBoard(current.base).doc, migrateBoard(current).doc, migrateBoard(remoteRecord).doc, this.attachmentRole,
+          );
+          if (mergeResult && !mergeResult.conflicts.length) rebased = {
+            ...remoteRecord, schemaVersion: SCHEMA_VERSION, doc: mergeResult.doc, name: mergeResult.doc.name,
+            camera: current.camera, updatedAt: Date.now(),
+          };
+        }
+        if (!rebased || mergeResult?.conflicts.length) {
           const mine = migrateBoard(current);
           const copyId = crypto.randomUUID();
           const name = copyName(mine.doc.name).slice(0, 200);
@@ -418,6 +794,10 @@ export class AccountBoardCache implements BoardRepository {
           await tx.objectStore('meta').put(next, 'outboxSequence');
           notice = { name, deletion: current.deleted };
           await tx.objectStore('meta').put(notice, 'syncNotice');
+          if (mergeResult) rebased = {
+            ...remoteRecord, schemaVersion: SCHEMA_VERSION, doc: mergeResult.doc, name: mergeResult.doc.name,
+            camera: current.camera, updatedAt: Date.now(),
+          };
         }
       }
       for (const op of pending) await tx.objectStore('outbox').delete(op.id);

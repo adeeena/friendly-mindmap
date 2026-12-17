@@ -14,9 +14,11 @@ export function canonicalJson(value: unknown): string {
 export async function mutation(
   pool: Pool, ownerId: string, mutationId: string, request: unknown,
   action: (client: PoolClient, account: Account) => Promise<Record<string, unknown>>,
+  previousRequests: readonly unknown[] = [],
 ): Promise<Record<string, unknown>> {
   uuid(mutationId);
   const fingerprint = digest(canonicalJson(request));
+  const previousFingerprints = new Set(previousRequests.map((previous) => digest(canonicalJson(previous))));
   return transaction(pool, async (client) => {
     const account = await activeAccount(client, ownerId);
     await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [`${ownerId}:${mutationId}`]);
@@ -25,7 +27,7 @@ export async function mutation(
     );
     const existing = receipt.rows[0];
     if (existing) {
-      if (existing.request_hash !== fingerprint) {
+      if (existing.request_hash !== fingerprint && !previousFingerprints.has(existing.request_hash)) {
         throw new ApiError(409, 'MUTATION_MISMATCH', 'This operation identifier was already used for a different request.');
       }
       return existing.result;

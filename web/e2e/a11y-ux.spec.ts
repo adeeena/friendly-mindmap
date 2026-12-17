@@ -149,7 +149,7 @@ for (const theme of THEMES) {
 
 for (const language of LANGUAGES) {
   for (const theme of THEMES) {
-    test(`AXE: save toast, boards, export, login and tag popover in ${language} / ${theme}`, async ({ page, browserName, isMobile }) => {
+    test(`AXE: attachment toast, boards, export, login and tag popover in ${language} / ${theme}`, async ({ page, browserName, isMobile }) => {
       test.skip(browserName !== 'chromium' || isMobile, 'the surface sweep runs on desktop Chromium');
       await openIn(page, language, theme);
       await page.keyboard.press('n');
@@ -157,15 +157,19 @@ for (const language of LANGUAGES) {
       await page.mouse.click(vp.x + 160, vp.y + 160);
       await page.keyboard.type('Surface');
       await page.keyboard.press('Escape');
-      await page.keyboard.press('ControlOrMeta+s');
+      await page.locator('[data-node-id]').first().evaluate((element) => {
+        const data = new DataTransfer();
+        data.items.add(new File([new Uint8Array(5_242_881)], 'file.txt', { type: 'text/plain' }));
+        element.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: data }));
+      });
       await expect(page.locator('.bm-toast')).toBeVisible();
       await expectNoViolations(page);
-      await page.locator('button.bm-board-btn').click();
+      await page.locator('.bm-account-tools button').nth(0).click();
       await expect(page.locator('bm-board-switcher, [role="dialog"]').first()).toBeVisible();
       await expectNoViolations(page);
       await page.keyboard.press('Escape');
 
-      await page.locator('[data-command="export.open"]').click();
+      await page.locator('.bm-account-tools button').nth(1).click();
       await expect(page.getByRole('dialog')).toBeVisible();
       await expectNoViolations(page);
       await page.keyboard.press('Escape');

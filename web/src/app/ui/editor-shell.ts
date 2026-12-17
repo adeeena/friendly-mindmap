@@ -3,6 +3,7 @@ import {
   Component,
   DestroyRef,
   ElementRef,
+  afterNextRender,
   computed,
   effect,
   inject,
@@ -72,7 +73,6 @@ const COMMAND_TEXT: Record<string, [label: MessageKey, group: MessageKey]> = {
   'node.collapse': ['cmd.collapse', 'group.node'],
   'notes.toggle': ['cmd.notes', 'group.node'],
   'node.checklist': ['cmd.convertChecklist', 'group.node'],
-  'node.todo': ['cmd.toggleTodo', 'group.node'],
   'node.resetPosition': ['cmd.resetPosition', 'group.node'],
   'tags.manage': ['cmd.manageTags', 'group.tags'],
   'tags.clear': ['cmd.clearTagFilter', 'group.tags'],
@@ -189,7 +189,7 @@ function localized(c: Command): Command {
     <div class="bm-toasts" aria-live="polite">
       @for (toast of toaster.toasts(); track toast.id) {
         <div class="bm-toast bm-panel" [class.error]="toast.kind === 'error'" [class.warning]="toast.kind === 'warning'" [attr.role]="toast.kind === 'error' ? 'alert' : 'status'">
-          {{ toast.text }}
+          <span>{{ toast.text }}</span>
           <button type="button" class="bm-button" [attr.aria-label]="t('common.dismiss')" (click)="toaster.dismiss(toast.id)"><bm-icon name="close" [size]="14" /></button>
         </div>
       }
@@ -217,7 +217,7 @@ export class EditorShell {
   private openDialog: DialogRef<unknown> | null = null;
 
   protected readonly zoomPct = computed(() => Math.round(this.store.camera().zoom * 100));
-  protected readonly notesVisible = computed(() => this.store.notesOpen());
+  protected readonly notesVisible = computed(() => this.store.notesOpen() && this.store.selectedIds().length === 1);
   protected readonly banners = computed(() =>
     [this.session.storageWarning(), this.session.statusMessage(), this.session.conflictMessage(),
       this.workspace.error() ? { key: this.workspace.error()! } : null,
@@ -242,8 +242,89 @@ export class EditorShell {
     inject(HotkeyService).listen(destroyRef);
     this.registry.textEditing = () => !!this.store.editingId();
     const doc = this.host.nativeElement.ownerDocument;
-    // Menus render in the CDK overlay; as a named region their content sits inside a landmark.
+    const win = doc.defaultView;
+    const viewport = win?.visualViewport;
     const overlay = inject(OverlayContainer).getContainerElement();
+    if (win && viewport) {
+      const safeInsets = () => {
+        const style = win.getComputedStyle(this.host.nativeElement);
+        const read = (side: string) => Number.parseFloat(style.getPropertyValue(`--bm-safe-${side}`)) || 0;
+        return { top: read('top'), right: read('right'), bottom: read('bottom'), left: read('left') };
+      };
+      let overlayFrame = 0;
+      const positionMenus = () => {
+        cancelAnimationFrame(overlayFrame);
+        overlayFrame = requestAnimationFrame(() => {
+          const safe = safeInsets();
+          for (const pane of overlay.querySelectorAll<HTMLElement>('.cdk-overlay-connected-position-bounding-box .cdk-overlay-pane')) {
+            if (!pane.querySelector('.bm-menu')) continue;
+            const rect = pane.getBoundingClientRect();
+            const minX = viewport.offsetLeft + Math.max(8, safe.left);
+            const minY = viewport.offsetTop + Math.max(8, safe.top);
+            const maxX = viewport.offsetLeft + viewport.width - Math.max(8, safe.right);
+            const maxY = viewport.offsetTop + viewport.height - Math.max(8, safe.bottom);
+            const [x = 0, y = 0] = pane.style.translate.split(' ').map((part) => Number.parseFloat(part) || 0);
+            const left = rect.left - x;
+            const right = rect.right - x;
+            const top = rect.top - y;
+            const bottom = rect.bottom - y;
+            const dx = left < minX ? minX - left : Math.min(0, maxX - right);
+            const dy = top < minY ? minY - top : Math.min(0, maxY - bottom);
+            const translate = dx || dy ? `${dx}px ${dy}px` : '';
+            if (pane.style.translate !== translate) pane.style.translate = translate;
+          }
+        });
+      };
+      const observer = new MutationObserver(positionMenus);
+      observer.observe(overlay, { subtree: true, childList: true, attributes: true, attributeFilter: ['style'] });
+      const positionViewport = () => {
+        const safe = safeInsets();
+        for (const style of [this.host.nativeElement.style, overlay.style]) {
+          style.setProperty('--bm-visual-left', `${Math.max(0, viewport.offsetLeft)}px`);
+          style.setProperty('--bm-visual-top', `${Math.max(0, viewport.offsetTop)}px`);
+          style.setProperty('--bm-visual-right', `${Math.max(0, win.innerWidth - viewport.offsetLeft - viewport.width)}px`);
+          style.setProperty('--bm-visual-bottom', `${Math.max(0, win.innerHeight - viewport.offsetTop - viewport.height)}px`);
+          style.setProperty('--bm-visual-width', `${viewport.width}px`);
+          style.setProperty('--bm-visual-height', `${viewport.height}px`);
+        }
+        for (const [side, value] of Object.entries(safe)) {
+          overlay.style.setProperty(`--bm-safe-${side}`, `${value}px`);
+        }
+        const canvas = this.host.nativeElement.querySelector<HTMLElement>('.bm-canvas');
+        if (canvas) {
+          const rect = canvas.getBoundingClientRect();
+          const toolbar = this.host.nativeElement.querySelector<HTMLElement>('bm-toolbar')?.getBoundingClientRect();
+          const insets = {
+            left: Math.max(0, viewport.offsetLeft + safe.left - rect.left, (toolbar?.right ?? viewport.offsetLeft) - rect.left),
+            top: Math.max(0, viewport.offsetTop + safe.top - rect.top),
+            right: Math.max(0, rect.right - viewport.offsetLeft - viewport.width + safe.right),
+            bottom: Math.max(0, rect.bottom - viewport.offsetTop - viewport.height + safe.bottom),
+          };
+          for (const [side, value] of Object.entries(insets)) {
+            canvas.style.setProperty(`--bm-canvas-visible-${side}`, `${value}px`);
+          }
+        }
+        positionMenus();
+      };
+      positionViewport();
+      viewport.addEventListener('resize', positionViewport);
+      viewport.addEventListener('scroll', positionViewport);
+      afterNextRender(() => {
+        const canvas = this.host.nativeElement.querySelector<HTMLElement>('.bm-canvas');
+        if (!canvas) return;
+        const observer = new ResizeObserver(positionViewport);
+        observer.observe(canvas);
+        positionViewport();
+        destroyRef.onDestroy(() => observer.disconnect());
+      });
+      destroyRef.onDestroy(() => {
+        observer.disconnect();
+        cancelAnimationFrame(overlayFrame);
+        viewport.removeEventListener('resize', positionViewport);
+        viewport.removeEventListener('scroll', positionViewport);
+      });
+    }
+    // Menus render in the CDK overlay; as a named region their content sits inside a landmark.
     overlay.setAttribute('role', 'region');
     overlay.setAttribute('aria-label', APP_INFO.name);
     const typeAhead = (e: KeyboardEvent) => this.bufferTypeAhead(e);
@@ -497,7 +578,6 @@ export class EditorShell {
       { id: 'node.collapse', label: 'Collapse / expand', group: 'Node', keys: ['mod+.'], run: () => s.toggleCollapse(), enabled: hasSel },
       { id: 'notes.toggle', label: 'Notes & attachments', group: 'Node', run: () => s.notesOpen.update((v) => !v), enabled: () => s.selectedIds().length === 1 || s.notesOpen() },
       { id: 'node.checklist', label: 'Convert to checklist', group: 'Node', run: () => s.convertToChecklist(), enabled: () => editable() && hasSel() },
-      { id: 'node.todo', label: 'Toggle todo list for children', group: 'Node', run: () => s.setTodo(!s.doc().nodes[s.primaryId()!]?.todo), enabled: () => editable() && hasSel() },
       { id: 'tags.manage', label: 'Manage & filter tags', group: 'Tags', run: () => this.modal(TagManager, {
         ariaLabelledBy: 'bm-tags-title', anchor: this.host.nativeElement.querySelector<HTMLElement>('[data-view-control="tags"]'),
       }) },

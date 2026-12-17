@@ -1,4 +1,5 @@
-import { SCHEMA_VERSION, StoredBoard } from './model';
+import { SCHEMA_VERSION, StoredBoard, createNode } from './model';
+import { richToPlain } from './rich-text';
 import { BoardValidationError, validateBoardDoc, validateCamera } from './validate';
 
 type RawBoard = Record<string, unknown>;
@@ -7,11 +8,40 @@ type RawBoard = Record<string, unknown>;
 export const MIGRATIONS: Record<number, (raw: RawBoard) => RawBoard> = {
   // v2 only adds optional layoutOffset/edgeStyle fields, so v1 data is already valid.
   1: (raw) => raw,
+  // v3 metadata is optional; legacy edit times are unknown.
+  2: (raw) => raw,
+  3: (raw) => {
+    const doc = validateBoardDoc(raw['doc'], 3);
+    const copies = new Map<string, string>();
+    const todoNodes = Object.values(doc.nodes).filter((node) => node.todo).sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+    for (const node of todoNodes) {
+      const base = `legacy-todo:${node.id.slice(0, 70)}`;
+      let id = base;
+      let suffix = 1;
+      while (Object.prototype.hasOwnProperty.call(doc.nodes, id)) id = `${base}:${suffix++}`;
+      const items = (doc.children[node.id] ?? []).map((childId, index) => ({
+        id: String(index),
+        text: richToPlain(doc.nodes[childId]!.text),
+        checked: doc.nodes[childId]!.checked === true,
+      }));
+      doc.nodes[id] = createNode({
+        id, parentId: node.parentId, kind: 'checklist', x: node.x + 360, y: node.y, items,
+      });
+      copies.set(node.id, id);
+    }
+    for (const key of Object.keys(doc.children)) {
+      doc.children[key] = doc.children[key]!.flatMap((id) => {
+        const copy = copies.get(id);
+        return copy ? [id, copy] : [id];
+      });
+    }
+    return { ...raw, doc };
+  },
 };
 
 export class NewerSchemaError extends Error {
-  constructor(readonly version: number) {
-    super(`Board uses schema version ${version}, newer than supported ${SCHEMA_VERSION}`);
+  constructor(readonly version: number, supported = SCHEMA_VERSION) {
+    super(`Board uses schema version ${version}, newer than supported ${supported}`);
   }
 }
 
@@ -34,7 +64,7 @@ export function migrateBoard(input: unknown, migrations = MIGRATIONS, current = 
     schemaVersion: current,
     revision: typeof raw['revision'] === 'number' ? (raw['revision'] as number) : 0,
     updatedAt: typeof raw['updatedAt'] === 'number' ? (raw['updatedAt'] as number) : Date.now(),
-    doc: validateBoardDoc(raw['doc']),
+    doc: validateBoardDoc(raw['doc'], current),
     camera: validateCamera(raw['camera']),
   };
 }

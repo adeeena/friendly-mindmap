@@ -4,6 +4,7 @@ import {
   DestroyRef,
   ElementRef,
   afterNextRender,
+  afterRenderEffect,
   computed,
   inject,
 } from '@angular/core';
@@ -119,6 +120,18 @@ export class Viewport {
 
   constructor() {
     const destroyRef = inject(DestroyRef);
+    let revealFrame = 0;
+    const revealEditingNode = () => {
+      cancelAnimationFrame(revealFrame);
+      revealFrame = requestAnimationFrame(() => this.revealEditingNode());
+    };
+    afterRenderEffect(() => {
+      const id = this.store.editingId();
+      if (id) {
+        this.store.sizes()[id];
+        revealEditingNode();
+      }
+    });
     afterNextRender(() => {
       const el = this.host.nativeElement;
       const ro = new ResizeObserver(() => this.store.viewport.set({ w: el.clientWidth, h: el.clientHeight }));
@@ -131,15 +144,58 @@ export class Viewport {
       this.document.addEventListener('keyup', keyup);
       const blur = () => (this.controller.spaceHeld = false);
       this.document.defaultView?.addEventListener('blur', blur);
+      const visualViewport = this.document.defaultView?.visualViewport;
+      visualViewport?.addEventListener('resize', revealEditingNode);
+      visualViewport?.addEventListener('scroll', revealEditingNode);
+      this.document.addEventListener('selectionchange', revealEditingNode);
       destroyRef.onDestroy(() => {
         ro.disconnect();
         el.removeEventListener('wheel', wheel);
         this.document.removeEventListener('keydown', keydown);
         this.document.removeEventListener('keyup', keyup);
         this.document.defaultView?.removeEventListener('blur', blur);
+        visualViewport?.removeEventListener('resize', revealEditingNode);
+        visualViewport?.removeEventListener('scroll', revealEditingNode);
+        this.document.removeEventListener('selectionchange', revealEditingNode);
+        cancelAnimationFrame(revealFrame);
         cancelAnimationFrame(this.raf);
       });
     });
+  }
+
+  private revealEditingNode(): void {
+    const id = this.store.editingId();
+    const visual = this.document.defaultView?.visualViewport;
+    const node = this.document.activeElement?.closest<HTMLElement>('[data-node-id]');
+    if (!id || !visual || node?.dataset['nodeId'] !== id) return;
+    const viewport = this.host.nativeElement.getBoundingClientRect();
+    const rect = node.getBoundingClientRect();
+    const pad = 16;
+    const left = Math.max(viewport.left, visual.offsetLeft) + pad;
+    const top = Math.max(viewport.top, visual.offsetTop) + pad;
+    const right = Math.min(viewport.right, visual.offsetLeft + visual.width) - pad;
+    const bottom = Math.min(viewport.bottom, visual.offsetTop + visual.height) - pad;
+    if (right <= left || bottom <= top) return;
+    const shift = (start: number, end: number, min: number, max: number) => {
+      if (start < min) return min - start;
+      if (end - start <= max - min && end > max) return max - end;
+      if (start >= max) return min - start;
+      return 0;
+    };
+    let target = rect;
+    if (rect.width > right - left || rect.height > bottom - top) {
+      const selection = this.document.getSelection();
+      if (selection?.focusNode && node.contains(selection.focusNode)) {
+        const range = this.document.createRange();
+        range.setStart(selection.focusNode, selection.focusOffset);
+        range.collapse(true);
+        const caret = range.getBoundingClientRect();
+        if (caret.height) target = caret;
+      }
+    }
+    const dx = shift(target.left, target.right, left, right);
+    const dy = shift(target.top, target.bottom, top, bottom);
+    if (dx || dy) this.store.camera.update((camera) => ({ ...camera, x: camera.x + dx, y: camera.y + dy }));
   }
 
   private localPoint(e: { clientX: number; clientY: number }) {

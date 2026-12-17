@@ -12,6 +12,7 @@ import {
   untracked,
 } from '@angular/core';
 import { Editor } from '@tiptap/core';
+import { Dialog } from '@angular/cdk/dialog';
 import { childrenOf } from '../core/commands';
 import { textDoc } from '../core/model';
 import { isRichEmpty, richToHtml } from '../core/rich-text';
@@ -19,6 +20,8 @@ import { EditorStore, newTxn } from '../editor/editor-store';
 import { CommandRegistry, isMac } from '../editor/commands';
 import { t } from '../i18n';
 import { checklistOf, checklistProgress } from '../io/checklist-export';
+import { BoardSession } from '../persistence/board-session';
+import { BoardReferenceDialog } from './board-reference-dialog';
 import { ChecklistItems } from './checklist-items';
 import { Icon } from './icon';
 import { RichEditor } from './rich-editor';
@@ -89,17 +92,6 @@ function replayEditorKey(editor: Editor, token: string): void {
   },
   template: `
     <div class="bm-node-body">
-      @if (todoParent()) {
-        <input
-          type="checkbox"
-          class="bm-check"
-          [checked]="!!node().checked"
-          [disabled]="store.readOnly()"
-          [attr.aria-label]="t('node.done', { text: label() })"
-          (change)="toggleChecked($event)"
-          (click)="$event.stopPropagation()"
-        />
-      }
       @if (style().emoji) {
         <span class="bm-emoji" aria-hidden="true">{{ style().emoji }}</span>
       }
@@ -147,6 +139,13 @@ function replayEditorKey(editor: Editor, token: string): void {
             <bm-icon name="attach" [size]="14" />{{ node().attachments!.length }}
           </button>
         }
+        @if (referenceCount()) {
+          <button type="button" class="bm-badge bm-badge-btn"
+            [attr.aria-label]="t('references.count', { n: referenceCount() })"
+            (pointerdown)="$event.stopPropagation()" (click)="openReferences($event)">
+            <bm-icon name="link" [size]="14" />{{ referenceCount() }}
+          </button>
+        }
       </div>
     }
     @if (hasChildren()) {
@@ -156,11 +155,11 @@ function replayEditorKey(editor: Editor, token: string): void {
         [class]="'side-' + childSide()"
         [class.is-collapsed]="node().collapsed"
         tabindex="-1"
-        [attr.aria-label]="node().collapsed ? t('node.expand', { n: descendantCount() }) : t('node.collapse')"
+        [attr.aria-label]="node().collapsed ? t('node.expand', { n: childCount() }) : t('node.collapse')"
         (pointerdown)="$event.stopPropagation()"
         (click)="toggleCollapse($event)"
       >
-        {{ node().collapsed ? descendantCount() : '−' }}
+        {{ node().collapsed ? childCount() : '−' }}
       </button>
     }
     @if (showHandles()) {
@@ -195,6 +194,8 @@ export class NodeView {
   protected readonly t = t;
   protected readonly store = inject(EditorStore);
   private readonly registry = inject(CommandRegistry);
+  private readonly dialog = inject(Dialog);
+  private readonly session = inject(BoardSession);
   private readonly host = inject<ElementRef<HTMLElement>>(ElementRef);
   readonly nodeId = input.required<string>();
 
@@ -231,10 +232,6 @@ export class NodeView {
   protected readonly animate = computed(
     () => this.store.settings().autoAlign && !this.store.dragging() && !this.ghost(),
   );
-  protected readonly todoParent = computed(() => {
-    const p = this.node()?.parentId;
-    return !!p && !!this.store.doc().nodes[p]?.todo;
-  });
   protected readonly progress = computed(() => {
     const c = checklistOf(this.store.doc(), this.nodeId());
     return c && c.items.length ? checklistProgress(c) : null;
@@ -244,17 +241,9 @@ export class NodeView {
     const tags = this.store.doc().tags;
     return this.style().tags.map((t) => tags[t]).filter((t) => !!t);
   });
-  protected readonly badges = computed(() => !!this.progress() || this.hasNote() || !!this.node()?.attachments?.length);
-  protected readonly descendantCount = computed(() => {
-    const doc = this.store.doc();
-    let n = 0;
-    const stack = [...childrenOf(doc, this.nodeId())];
-    while (stack.length) {
-      n++;
-      stack.push(...childrenOf(doc, stack.pop()!));
-    }
-    return n;
-  });
+  protected readonly referenceCount = computed(() => this.store.referenceCounts().get(this.nodeId()) ?? 0);
+  protected readonly badges = computed(() => !!this.progress() || this.hasNote() || !!this.node()?.attachments?.length || !!this.referenceCount());
+  protected readonly childCount = computed(() => childrenOf(this.store.doc(), this.nodeId()).length);
   protected readonly tabbable = computed(() => {
     const primary = this.store.primaryId();
     if (primary) return primary === this.nodeId();
@@ -263,10 +252,9 @@ export class NodeView {
   protected readonly ariaLabel = computed(() => {
     const parts = [this.label()];
     if (this.node()?.kind === 'checklist') parts.push(t('node.ariaChecklist'));
-    if (this.todoParent()) parts.push(this.node()?.checked ? t('node.ariaDone') : t('node.ariaNotDone'));
     const p = this.progress();
     if (p) parts.push(t('node.ariaProgress', { done: p.done, total: p.total }));
-    if (this.node()?.collapsed) parts.push(t('node.ariaHidden', { n: this.descendantCount() }));
+    if (this.node()?.collapsed) parts.push(t('node.ariaHidden', { n: this.childCount() }));
     return parts.join(', ');
   });
 
@@ -525,10 +513,6 @@ export class NodeView {
     }
   }
 
-  protected toggleChecked(e: Event): void {
-    this.store.setChecked(this.nodeId(), (e.target as HTMLInputElement).checked);
-  }
-
   protected toggleCollapse(e: Event): void {
     e.stopPropagation();
     this.store.toggleCollapse(this.nodeId());
@@ -548,5 +532,15 @@ export class NodeView {
     e.stopPropagation();
     this.store.select([this.nodeId()]);
     this.store.notesOpen.set(true);
+  }
+
+  protected openReferences(e: Event): void {
+    e.stopPropagation();
+    const nodeId = this.nodeId();
+    this.store.select([nodeId]);
+    this.dialog.open(BoardReferenceDialog, {
+      data: { boardId: this.store.doc().id, nodeId, repository: this.session.repository },
+      ariaLabelledBy: 'bm-references-title',
+    });
   }
 }

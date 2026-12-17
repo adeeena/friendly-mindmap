@@ -4,17 +4,20 @@ import {
   AttachmentMeta,
   BoardDoc,
   BoardSummary,
+  ROOT_KEY,
   SCHEMA_VERSION,
   StoredBoard,
   cloneJson,
   createBoard,
   createId,
 } from '../core/model';
+import { addLink, deleteSubtrees, descendantsOf } from '../core/commands';
 import { validateBoardDoc, validateCamera } from '../core/validate';
 import { EditorStore } from '../editor/editor-store';
 import { Msg, t } from '../i18n';
 import {
-  AttachmentPolicyError, BOARD_REPOSITORY, BoardRepository, MemoryBoardRepository, RevisionConflictError, assertAttachmentWrite,
+  AttachmentPolicyError, BOARD_REPOSITORY, BoardAttachmentCopy, BoardBatchWrite, BoardRepository, MemoryBoardRepository,
+  RevisionConflictError, assertAttachmentWrite,
 } from './board-repository';
 import { attachmentPolicyViolation } from '../../../../shared/attachment-policy';
 import { IndexedDbBoardRepository, probeIndexedDb } from './indexeddb-repository';
@@ -332,7 +335,10 @@ export class BoardSession {
 
   async open(id: string, opts: { keepCamera?: boolean } = {}): Promise<boolean> {
     const generation = this.generation;
-    if (id !== this.store.doc().id) await this.flush();
+    if (id !== this.store.doc().id) {
+      await this.flush();
+      if (this.dirty) return false;
+    }
     if (generation !== this.generation) return false;
     return this.openPersisted(id, opts);
   }
@@ -368,7 +374,7 @@ export class BoardSession {
     if (!readOnly) this.statusMessage.set(null);
     this.status.set('saved');
     await this.repo.setMeta(LAST_BOARD_KEY, id).catch(() => undefined);
-    void this.collectOrphanAttachments(board.doc);
+    if (!readOnly) void this.collectOrphanAttachments(board.doc);
     return true;
   }
 
@@ -376,7 +382,7 @@ export class BoardSession {
     await this.flush();
     const generation = this.generation;
     const repository = this.repo;
-    const board = doc ?? createBoard(name);
+    const board = doc ?? { ...createBoard(name), contentEditedAt: Date.now() };
     const camera = { x: (this.store.viewport().w / 2) | 0, y: (this.store.viewport().h / 3) | 0, zoom: 1 };
     await repository.save({ id: board.id, name: board.name, schemaVersion: SCHEMA_VERSION, updatedAt: Date.now(), doc: board, camera }, null);
     if (generation !== this.generation) throw new Error('Workspace changed during board creation');
@@ -448,8 +454,11 @@ export class BoardSession {
     const rec = await repository.load(id);
     if (generation !== this.generation) return;
     if (!rec) return;
-    const doc = { ...(rec.doc as BoardDoc), name: clean };
-    await repository.save({ ...rec, name: clean, doc, updatedAt: Date.now() }, rec.revision);
+    const board = migrateBoard(rec);
+    if (board.doc.name === clean) return;
+    const now = Date.now();
+    const doc = { ...board.doc, name: clean, contentEditedAt: now };
+    await repository.save({ ...rec, name: clean, doc, schemaVersion: board.schemaVersion, updatedAt: now }, rec.revision);
     if (generation !== this.generation) return;
     await this.refreshList();
   }
@@ -470,6 +479,161 @@ export class BoardSession {
     if (generation !== this.generation) return null;
     await this.refreshList();
     return copy.id;
+  }
+
+  async moveSubtreeToNewBoard(nodeId: string, name: string): Promise<string> {
+    const sourceId = this.store.doc().id;
+    const sourceVersion = this.store.docVersion();
+    const repository = this.repo;
+    if (this.store.readOnly() || !this.store.doc().nodes[nodeId]?.parentId) throw new Error('Only an editable non-root node can be moved');
+    const saved = await this.saveNow();
+    if (!saved.ok) throw new Error(t('msg.saveFailed'));
+    const sourceRecord = await repository.load(sourceId);
+    if (!sourceRecord) throw new Error('The source board is unavailable');
+    if (repository !== this.repo || sourceId !== this.store.doc().id || sourceVersion !== this.store.docVersion()) {
+      throw new RevisionConflictError(sourceRecord.revision);
+    }
+
+    const sourceDoc = migrateBoard(sourceRecord).doc;
+    const moving = new Set([nodeId, ...descendantsOf(sourceDoc, nodeId)]);
+    const targetId = createId();
+    const cleanName = name.trim().slice(0, 200);
+    if (!cleanName) throw new Error('A destination board name is required');
+    const timestamp = Date.now();
+    const writerId = createId();
+    const targetDoc: BoardDoc = {
+      ...createBoard(cleanName, targetId),
+      settings: cloneJson(sourceDoc.settings),
+      tags: cloneJson(sourceDoc.tags),
+      contentEditedAt: timestamp,
+      editStamps: {},
+    };
+    targetDoc.editStamps ??= {};
+    for (const id of moving) {
+      const node = sourceDoc.nodes[id];
+      if (!node) throw new Error('The source subtree is incomplete');
+      targetDoc.nodes[id] = cloneJson(node);
+      targetDoc.children[id] = (sourceDoc.children[id] ?? []).filter((child) => moving.has(child));
+      for (const [key, stamp] of Object.entries(sourceDoc.editStamps ?? {})) {
+        if (key.startsWith(`node/${id}/`) || key.startsWith(`checklist/${id}/`)) {
+          targetDoc.editStamps[key] = cloneJson(stamp);
+        }
+      }
+    }
+    targetDoc.nodes[nodeId]!.parentId = null;
+    targetDoc.children[ROOT_KEY] = [nodeId];
+
+    const stamp = (doc: BoardDoc, key: string) => {
+      (doc.editStamps ??= {})[key] = { timestamp, writerId };
+    };
+    const addReference = (doc: BoardDoc, from: string, boardId: string, targetNodeId: string) => {
+      const references = (doc.references ??= {});
+      let id = createId();
+      while (references[id]) id = createId();
+      references[id] = { id, from, boardId, nodeId: targetNodeId };
+      stamp(doc, `references/${id}`);
+    };
+
+    for (const link of Object.values(sourceDoc.links)) {
+      const fromMoved = moving.has(link.from);
+      const toMoved = moving.has(link.to);
+      if (fromMoved && toMoved) targetDoc.links[link.id] = cloneJson(link);
+      else if (fromMoved) addReference(targetDoc, link.from, sourceId, link.to);
+      else if (toMoved) addReference(sourceDoc, link.from, targetId, link.to);
+    }
+    for (const reference of Object.values(sourceDoc.references ?? {})) {
+      const fromMoved = moving.has(reference.from);
+      const targetMoved = reference.boardId === sourceId && moving.has(reference.nodeId);
+      if (fromMoved && targetMoved) {
+        const linkId = createId();
+        addLink(targetDoc, reference.from, reference.nodeId, linkId);
+        stamp(targetDoc, `links/${linkId}`);
+        delete sourceDoc.references![reference.id];
+        stamp(sourceDoc, `references/${reference.id}`);
+      } else if (fromMoved) {
+        targetDoc.references ??= {};
+        targetDoc.references[reference.id] = cloneJson(reference);
+        stamp(targetDoc, `references/${reference.id}`);
+        delete sourceDoc.references![reference.id];
+        stamp(sourceDoc, `references/${reference.id}`);
+      } else if (targetMoved) {
+        sourceDoc.references![reference.id] = { ...reference, boardId: targetId };
+        stamp(sourceDoc, `references/${reference.id}`);
+      }
+    }
+
+    const writes: BoardBatchWrite[] = [];
+    const attachmentCopies: BoardAttachmentCopy[] = [];
+    for (const node of Object.values(targetDoc.nodes)) {
+      for (const meta of node.attachments ?? []) {
+        const violation = attachmentPolicyViolation(repository.attachmentRole, node.attachments?.map((attachment) => attachment.size) ?? []);
+        if (violation) throw new AttachmentPolicyError(violation);
+        attachmentCopies.push({
+          sourceBoardId: sourceId, sourceId: meta.id, boardId: targetId, meta,
+          context: { nodeId: node.id, attachments: node.attachments ?? [] },
+        });
+      }
+      stamp(targetDoc, `node/${node.id}/$created`);
+      stamp(sourceDoc, `node/${node.id}/$deleted`);
+    }
+    for (const parentId of new Set([...moving].map((id) => sourceDoc.nodes[id]?.parentId).filter((id): id is string => !!id))) {
+      stamp(sourceDoc, `children/${parentId}`);
+    }
+    stamp(sourceDoc, `children/${ROOT_KEY}`);
+    deleteSubtrees(sourceDoc, [nodeId]);
+    sourceDoc.contentEditedAt = timestamp;
+
+    const otherBoards = await repository.list();
+    for (const summary of otherBoards) {
+      if (summary.id === sourceId) continue;
+      const record = await repository.load(summary.id);
+      if (!record) continue;
+      const doc = migrateBoard(record).doc;
+      let changed = false;
+      for (const reference of Object.values(doc.references ?? {})) {
+        if (reference.boardId === sourceId && moving.has(reference.nodeId)) {
+          reference.boardId = targetId;
+          stamp(doc, `references/${reference.id}`);
+          changed = true;
+        }
+      }
+      if (changed) {
+        doc.contentEditedAt = timestamp;
+        writes.push({
+          record: { ...record, schemaVersion: SCHEMA_VERSION, updatedAt: timestamp, doc },
+          expectedRevision: record.revision,
+        });
+      }
+    }
+    if (repository !== this.repo || sourceId !== this.store.doc().id || sourceVersion !== this.store.docVersion()) {
+      throw new RevisionConflictError(sourceRecord.revision);
+    }
+
+    const targetCamera = cloneJson(this.store.camera());
+    writes.unshift({
+      record: {
+        id: targetId, name: cleanName, schemaVersion: SCHEMA_VERSION, updatedAt: timestamp,
+        doc: targetDoc, camera: targetCamera,
+      },
+      expectedRevision: null,
+    });
+    writes.push({
+      record: {
+        ...sourceRecord, name: sourceDoc.name, schemaVersion: SCHEMA_VERSION, updatedAt: timestamp,
+        doc: sourceDoc,
+      },
+      expectedRevision: sourceRecord.revision,
+    });
+    const results = await repository.saveBatch(writes, attachmentCopies);
+    writes.forEach((write, index) => {
+      this.channel?.postMessage({
+        type: 'saved', boardId: write.record.id, revision: results[index]!.revision, tab: this.tabId,
+      } satisfies BroadcastMessage);
+    });
+    await repository.collectUnreferencedAttachments?.(sourceId);
+    await this.refreshList();
+    if (repository === this.repo) await this.open(targetId);
+    return targetId;
   }
 
   private async persistCopy(doc: BoardDoc, camera: unknown, name: string, repository: BoardRepository): Promise<BoardDoc> {

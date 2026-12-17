@@ -1,3 +1,4 @@
+import 'fake-indexeddb/auto';
 import { TestBed } from '@angular/core/testing';
 import { Component, input } from '@angular/core';
 import { DialogRef } from '@angular/cdk/dialog';
@@ -10,8 +11,10 @@ import { BOARD_REPOSITORY, MemoryBoardRepository } from '../persistence/board-re
 import { CommandRegistry } from '../editor/commands';
 import { BoardSession } from '../persistence/board-session';
 import { WorkspaceSession } from '../persistence/workspace-session';
+import { WorkspaceFolderStore } from '../persistence/workspace-folders';
 import { NodeView } from './node-view';
 import { AccountActions } from './account-actions';
+import { EditorActions, Toaster } from './editor-actions';
 import { SettingsDialog } from './settings-dialog';
 import { Toolbar } from './toolbar';
 import { ContextToolbar } from './context-toolbar';
@@ -19,6 +22,11 @@ import { EdgeLayer } from './edge-layer';
 import { EdgeMenu } from './edge-menu';
 import { ColorPalette } from './color-palette';
 import { TagManager } from './tag-manager';
+import { BoardSwitcher } from './board-dialogs';
+
+if (typeof globalThis.structuredClone !== 'function') {
+  globalThis.structuredClone = <T>(value: T): T => JSON.parse(JSON.stringify(value));
+}
 
 class ResizeObserverStub {
   observe(): void {}
@@ -46,7 +54,185 @@ describe('UI components', () => {
     store = TestBed.inject(EditorStore);
   });
 
+  it('keeps recovery information without a successful-sync toast', async () => {
+    const workspace = TestBed.inject(WorkspaceSession);
+    workspace.account.set({ id: 'account', username: 'test', display_name: 'Test', role: 'admin' });
+    jest.spyOn(TestBed.inject(BoardSession), 'saveNow').mockResolvedValue({ ok: true, boardId: 'board', revision: 1 });
+    jest.spyOn(workspace, 'syncBoardNow').mockImplementation(async () => {
+      workspace.recoveryMessage.set({ key: 'sync.recovered', params: { name: 'Recovered' } });
+      return 'acknowledged';
+    });
+    await TestBed.inject(EditorActions).saveWorkspace();
+    expect(workspace.recoveryMessage()?.key).toBe('sync.recovered');
+    expect(TestBed.inject(Toaster).toasts()).toEqual([]);
+  });
+
+  describe('BoardSwitcher', () => {
+    beforeEach(() => {
+      TestBed.resetTestingModule();
+      TestBed.configureTestingModule({ providers: [
+        { provide: BOARD_REPOSITORY, useValue: new MemoryBoardRepository() },
+        { provide: DialogRef, useValue: { close: jest.fn() } },
+      ] });
+      setLanguage('en');
+    });
+
+    it('sorts known edit dates in either direction, leaving unknown dates last and breaking ties by name', async () => {
+      TestBed.inject(BoardSession).boards.set([
+        { id: 'z', name: 'Zulu', updatedAt: 9, contentEditedAt: 1000 },
+        { id: 'u', name: 'Unknown', updatedAt: 99 },
+        { id: 'a', name: 'Alpha', updatedAt: 1, contentEditedAt: 2000 },
+        { id: 'b', name: 'Beta', updatedAt: 2, contentEditedAt: 1000 },
+      ]);
+      const fixture = TestBed.createComponent(BoardSwitcher);
+      await fixture.whenStable();
+      const root = fixture.nativeElement as HTMLElement;
+      const names = () => [...root.querySelectorAll('.bm-board-title')].map((item) => item.textContent?.trim());
+      const sort = root.querySelector<HTMLSelectElement>('.bm-bd-sort select')!;
+      expect(names()).toEqual(['Alpha', 'Beta', 'Unknown', 'Zulu']);
+      expect(root.textContent).toContain('Last edit: unavailable');
+      expect(root.textContent).toContain(new Intl.DateTimeFormat('en', { dateStyle: 'medium', timeStyle: 'short' }).format(1000));
+      sort.value = 'oldest';
+      sort.dispatchEvent(new Event('change'));
+      await fixture.whenStable();
+      expect(names()).toEqual(['Beta', 'Zulu', 'Alpha', 'Unknown']);
+      sort.value = 'newest';
+      sort.dispatchEvent(new Event('change'));
+      await fixture.whenStable();
+      expect(names()).toEqual(['Alpha', 'Beta', 'Zulu', 'Unknown']);
+    });
+
+    it('uses the board ID to break equal-name and equal-date ties and localizes the controls', async () => {
+      const session = TestBed.inject(BoardSession);
+      session.boards.set([
+        { id: 'b', name: 'Same', updatedAt: 1, contentEditedAt: 1000 },
+        { id: 'a', name: 'Same', updatedAt: 1, contentEditedAt: 1000 },
+      ]);
+      const open = jest.spyOn(session, 'open').mockResolvedValue(true);
+      const fixture = TestBed.createComponent(BoardSwitcher);
+      setLanguage('fr');
+      try {
+        await fixture.whenStable();
+        const root = fixture.nativeElement as HTMLElement;
+        expect(root.textContent).toContain('Trier les tableaux');
+        expect(root.textContent).toContain('Dernière modification : plus récente');
+        root.querySelector<HTMLButtonElement>('.bm-board-open')!.click();
+        expect(open).toHaveBeenCalledWith('a');
+      } finally { setLanguage('en'); }
+    });
+
+    it('navigates and manages nested folders and board placement with accessible controls', async () => {
+      const workspace = TestBed.inject(WorkspaceSession);
+      const folderStore = new WorkspaceFolderStore({ kind: 'account', accountId: '4ea21251-4b9c-45ee-a826-55cefae883c2' });
+      workspace.folders.set(folderStore);
+      await folderStore.create('Alpha');
+      const rootFolder = await folderStore.create('Philips');
+      const childFolder = await folderStore.create('Projects', rootFolder.id);
+      await folderStore.placeBoard('appendix', childFolder.id);
+      await folderStore.placeBoard('review', childFolder.id);
+      TestBed.inject(BoardSession).boards.set([
+        { id: 'appendix', name: 'Appendix', updatedAt: 1, contentEditedAt: 100 },
+        { id: 'review', name: 'Review', updatedAt: 1, contentEditedAt: 200 },
+      ]);
+      const fixture = TestBed.createComponent(BoardSwitcher);
+      try {
+        await fixture.whenStable();
+        await folderStore.list();
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        await fixture.whenStable();
+        const root = fixture.nativeElement as HTMLElement;
+        const text = () => root.textContent ?? '';
+        expect(text()).toContain('Philips');
+        expect(text()).toContain('Projects');
+        expect(text()).toContain('Appendix');
+        expect([...root.querySelectorAll('.bm-bd-folder-row .bm-folder-name')].map((item) => item.textContent?.trim()))
+          .toEqual(['Alpha', 'Philips', 'Projects']);
+        const sort = root.querySelector<HTMLSelectElement>('.bm-bd-sort select')!;
+        sort.value = 'newest';
+        sort.dispatchEvent(new Event('change'));
+        await fixture.whenStable();
+        expect([...root.querySelectorAll('.bm-board-title')].map((item) => item.textContent?.trim()))
+          .toEqual(['Review', 'Appendix']);
+        const toggle = root.querySelector<HTMLButtonElement>('[aria-label="Expand or collapse Philips"]')!;
+        expect(toggle.getAttribute('aria-expanded')).toBe('true');
+        toggle.click();
+        await fixture.whenStable();
+        expect(root.querySelector('[aria-label="Expand or collapse Projects"]')).toBeNull();
+        expect(root.querySelector('#bm-board-folder-appendix')).toBeNull();
+        toggle.click();
+        await fixture.whenStable();
+        const placement = root.querySelector<HTMLSelectElement>('#bm-board-folder-appendix')!;
+        placement.value = '';
+        placement.dispatchEvent(new Event('change'));
+        await fixture.whenStable();
+        expect(await folderStore.boardFolder('appendix')).toBeNull();
+
+        const moveFolder = () => root.querySelector<HTMLSelectElement>('#bm-folder-move-' + childFolder.id)!;
+        const moveSpy = jest.spyOn(folderStore, 'move');
+        moveFolder().value = '';
+        moveFolder().dispatchEvent(new Event('change'));
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        await fixture.whenStable();
+        expect(moveSpy).toHaveBeenCalledTimes(1);
+        expect((await folderStore.list()).find((folder) => folder.id === childFolder.id)?.parentId).toBeNull();
+        expect(moveFolder().value).toBe('');
+        moveFolder().value = rootFolder.id;
+        expect(moveFolder().value).toBe(rootFolder.id);
+        moveFolder().dispatchEvent(new Event('change'));
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        await fixture.whenStable();
+        expect(moveSpy).toHaveBeenCalledTimes(2);
+        expect((await folderStore.list()).find((folder) => folder.id === childFolder.id)?.parentId).toBe(rootFolder.id);
+
+        const newName = root.querySelector<HTMLInputElement>('#bm-new-folder')!;
+        newName.value = 'Archive';
+        const createForm = newName.closest('form')!;
+        createForm.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+        await fixture.whenStable();
+        expect((await folderStore.list()).some((folder) => folder.name === 'Archive')).toBe(true);
+
+        root.querySelector<HTMLButtonElement>('[aria-label="Rename folder Projects"]')!.click();
+        await fixture.whenStable();
+        const rename = root.querySelector<HTMLInputElement>('#bm-folder-rename-' + childFolder.id)!;
+        rename.value = 'Appendices';
+        rename.closest('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+        await fixture.whenStable();
+        expect((await folderStore.list()).some((folder) => folder.name === 'Appendices')).toBe(true);
+      } finally {
+        fixture.destroy();
+        await folderStore.close();
+        await WorkspaceFolderStore.discard(folderStore.workspace);
+      }
+    });
+  });
+
   describe('NodeView', () => {
+    it('does not render a child checkbox for retained legacy todo metadata', async () => {
+      const parent = store.createRootAt({ x: 0, y: 0 }, { edit: false });
+      const child = store.addChild(parent, false)!;
+      store.mutate((doc) => { doc.nodes[parent].todo = true; doc.nodes[child].checked = true; });
+      const fixture = TestBed.createComponent(NodeHost);
+      fixture.componentRef.setInput('id', child);
+      await fixture.whenStable();
+      expect((fixture.nativeElement as HTMLElement).querySelector('input[type="checkbox"]')).toBeNull();
+    });
+
+    it('counts only direct children in a collapsed node badge and labels', async () => {
+      const id = store.createRootAt({ x: 0, y: 0 }, { edit: false });
+      const child = store.addChild(id, false)!;
+      store.addChild(id, false);
+      store.addChild(child, false);
+      store.mutate((doc) => { doc.nodes[id].collapsed = true; });
+      const fixture = TestBed.createComponent(NodeHost);
+      fixture.componentRef.setInput('id', id);
+      await fixture.whenStable();
+      const node = (fixture.nativeElement as HTMLElement).querySelector('[data-node-id]')!;
+      const toggle = node.querySelector('.bm-collapse')!;
+      expect(toggle.textContent?.trim()).toBe('2');
+      expect(toggle.getAttribute('aria-label')).toBe('Expand 2 direct children');
+      expect(node.getAttribute('aria-label')).toContain('2 direct children hidden');
+    });
+
     it.each(['none', 'rectangle', 'rounded'] as const)('renders the %s shape', async (shape) => {
       const id = store.createRootAt({ x: 40, y: 80 }, { shape, edit: false });
       const fixture = TestBed.createComponent(NodeHost);
@@ -446,7 +632,67 @@ describe('UI components', () => {
   });
 
   describe('ContextToolbar', () => {
-    it('applies shape and todo to every selected node and stays available while editing', async () => {
+    it('requires explicit confirmation before moving a child subtree to a new board', async () => {
+      const session = TestBed.inject(BoardSession);
+      await session.init();
+      const parent = store.createRootAt({ x: 0, y: 0 }, { edit: false });
+      store.select([parent]);
+      const child = store.addChild(parent, false)!;
+      store.select([child]);
+      const fixture = TestBed.createComponent(ContextToolbar);
+      await fixture.whenStable();
+      const button = (fixture.nativeElement as HTMLElement)
+        .querySelector<HTMLButtonElement>('button[aria-label="Move subtree to a new board"]');
+      expect(button).not.toBeNull();
+      button!.click();
+      await fixture.whenStable();
+      const dialog = document.querySelector<HTMLElement>('bm-move-subtree-dialog')!;
+      expect(dialog.textContent).toContain('detached from its current parent');
+      expect(dialog.querySelector<HTMLInputElement>('#bm-move-subtree-name')?.value).toBe(store.label(child));
+      dialog.querySelector<HTMLButtonElement>('button:not(.bm-primary)')!.click();
+      await fixture.whenStable();
+      expect(store.doc().nodes[child]?.parentId).toBe(parent);
+      expect(session.boards()).toHaveLength(1);
+    });
+
+    it('does not reparent a same-id board after the workspace changes', async () => {
+      const session = TestBed.inject(BoardSession);
+      await session.init();
+      const source = store.createRootAt({ x: 0, y: 0 }, { edit: false });
+      const target = store.createRootAt({ x: 100, y: 0 }, { edit: false });
+      store.select([source]);
+      const fixture = TestBed.createComponent(ContextToolbar);
+      await fixture.whenStable();
+      (fixture.nativeElement as HTMLElement).querySelector<HTMLButtonElement>('button[aria-label="Attach to another parent"]')!.click();
+      await fixture.whenStable();
+      jest.spyOn(session, 'repository', 'get').mockReturnValue(new MemoryBoardRepository());
+      const select = document.querySelector<HTMLSelectElement>('#bm-reparent-target')!;
+      select.value = target;
+      select.dispatchEvent(new Event('change'));
+      await fixture.whenStable();
+      const dialog = document.querySelector<HTMLElement>('bm-reparent-dialog')!;
+      dialog.querySelector<HTMLButtonElement>('.bm-primary')!.click();
+      await fixture.whenStable();
+      expect(dialog.querySelector('[role=alert]')?.textContent).toContain('no longer available');
+      expect(store.doc().nodes[source].parentId).toBeNull();
+    });
+
+    it('offers conversion of a checklist to text', async () => {
+      const id = store.createRootAt({ x: 0, y: 0 }, { edit: false });
+      store.mutate((doc) => {
+        doc.nodes[id].kind = 'checklist';
+        doc.nodes[id].items = [{ id: 'item', text: 'Milk', checked: true }];
+      });
+      store.select([id]);
+      const fixture = TestBed.createComponent(ContextToolbar);
+      await fixture.whenStable();
+      const button = (fixture.nativeElement as HTMLElement).querySelector<HTMLButtonElement>('button[aria-label="Convert checklist to text"]');
+      expect(button).not.toBeNull();
+      button!.click();
+      expect(store.doc().nodes[id].kind).toBe('topic');
+    });
+
+    it('applies shape to selected nodes without offering child-todo mode', async () => {
       const a = store.createRootAt({ x: 0, y: 0 }, { edit: false });
       const b = store.createRootAt({ x: 0, y: 200 }, { edit: false });
       store.select([a, b]);
@@ -454,10 +700,9 @@ describe('UI components', () => {
       await fixture.whenStable();
       const root = fixture.nativeElement as HTMLElement;
       (root.querySelector('button[aria-label="Rectangle"]') as HTMLButtonElement).click();
-      (root.querySelector('button[aria-label="Todo list for children"]') as HTMLButtonElement).click();
       expect(store.doc().nodes[a].shape).toBe('rectangle');
       expect(store.doc().nodes[b].shape).toBe('rectangle');
-      expect(store.doc().nodes[b].todo).toBe(true);
+      expect(root.querySelector('button[aria-label="Todo list for children"]')).toBeNull();
       store.beginEdit(a);
       await fixture.whenStable();
       fixture.detectChanges();

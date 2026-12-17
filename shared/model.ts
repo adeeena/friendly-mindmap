@@ -133,6 +133,18 @@ export interface CrossLink {
   edgeStyle?: EdgeStyle;
 }
 
+export interface BoardReference {
+  id: string;
+  from: NodeId;
+  boardId: string;
+  nodeId: NodeId;
+}
+
+export interface EditStamp {
+  timestamp: number;
+  writerId: string;
+}
+
 export interface TagDef {
   id: string;
   name: string;
@@ -157,6 +169,9 @@ export interface BoardDoc {
   links: Record<string, CrossLink>;
   tags: Record<string, TagDef>;
   settings: BoardSettings;
+  references?: Record<string, BoardReference>;
+  editStamps?: Record<string, EditStamp>;
+  contentEditedAt?: number;
 }
 
 export interface Camera {
@@ -165,7 +180,7 @@ export interface Camera {
   zoom: number;
 }
 
-export const SCHEMA_VERSION = 2;
+export const SCHEMA_VERSION = 4;
 
 export interface StoredBoard {
   schemaVersion: number;
@@ -179,6 +194,7 @@ export interface BoardSummary {
   id: string;
   name: string;
   updatedAt: number;
+  contentEditedAt?: number;
 }
 
 export const DEFAULT_SETTINGS: BoardSettings = {

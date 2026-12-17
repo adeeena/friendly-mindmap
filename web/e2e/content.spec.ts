@@ -83,6 +83,25 @@ test('notes panel edits a note and passes AXE', async ({ page }) => {
   expect(results.violations.map((v) => `${v.id}: ${v.nodes.length}`)).toEqual([]);
 });
 
+test('notes hide without a single selected node and retain their content', async ({ page }) => {
+  await addRoot(page, 200, 200, 'First');
+  await addRoot(page, 500, 300, 'Second');
+  await node(page, 'First').click();
+  await page.getByRole('toolbar', { name: 'Selection' }).getByRole('button', { name: 'Notes and attachments' }).click();
+  const panel = page.getByRole('complementary', { name: /Notes/ });
+  const note = panel.getByRole('textbox', { name: 'Note' });
+  await note.fill('Keep this note');
+  const canvas = (await page.locator('.bm-viewport').boundingBox())!;
+  await page.mouse.click(canvas.x + 400, canvas.y + 500);
+  await expect(panel).toBeHidden();
+  await node(page, 'First').click();
+  await expect(note).toContainText('Keep this note');
+  await node(page, 'Second').click({ modifiers: ['Shift'] });
+  await expect(panel).toBeHidden();
+  await node(page, 'First').click();
+  await expect(note).toContainText('Keep this note');
+});
+
 test('attach an image with thumbnail and enforce guest size/count limits', async ({ page }) => {
   await addRoot(page, 200, 200, 'Files');
   await page.getByRole('toolbar', { name: 'Selection' }).getByRole('button', { name: 'Notes and attachments' }).click();
@@ -99,6 +118,36 @@ test('attach an image with thumbnail and enforce guest size/count limits', async
   await expect(page.locator('bm-notes-panel .bm-error')).toContainText('5 MiB');
   await input.setInputFiles({ name: 'second.txt', mimeType: 'text/plain', buffer: Buffer.from('second') });
   await expect(page.locator('bm-notes-panel .bm-error')).toContainText('one attachment per block');
+});
+
+test('long attachment notifications fit the phone viewport and can be dismissed', async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 480 });
+  await page.evaluate(() => {
+    Object.defineProperty(window.visualViewport!, 'height', { configurable: true, value: 240 });
+    window.visualViewport!.dispatchEvent(new Event('resize'));
+  });
+  await addRoot(page, 120, 100, 'Files');
+  await node(page, 'Files').evaluate((element) => {
+    const data = new DataTransfer();
+    data.items.add(new File(['x'], `${'longfilename'.repeat(16)}.txt`, { type: 'text/plain' }));
+    element.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: data }));
+  });
+  const toast = page.locator('.bm-toast');
+  await expect(toast).toBeVisible();
+  const bounds = await toast.boundingBox();
+  const dismiss = toast.getByRole('button', { name: 'Dismiss' });
+  const button = await dismiss.boundingBox();
+  expect(bounds).not.toBeNull();
+  expect(button).not.toBeNull();
+  expect(bounds!.x).toBeGreaterThanOrEqual(0);
+  expect(bounds!.x + bounds!.width).toBeLessThanOrEqual(320);
+  expect(bounds!.y).toBeGreaterThanOrEqual(0);
+  expect(bounds!.y + bounds!.height).toBeLessThanOrEqual(240);
+  expect(button!.y).toBeGreaterThanOrEqual(0);
+  expect(button!.y + button!.height).toBeLessThanOrEqual(240);
+  expect(button!.x + button!.width).toBeLessThanOrEqual(320);
+  await dismiss.click();
+  await expect(toast).toHaveCount(0);
 });
 
 test('shopping list checklist shows progress', async ({ page }) => {
@@ -121,12 +170,102 @@ test('shopping list checklist shows progress', async ({ page }) => {
   await expect(list).toContainText('1/1');
 });
 
-test('todo children show checkboxes and progress', async ({ page }) => {
+test('long checklist items wrap and remain editable', async ({ page }) => {
+  await page.getByRole('button', { name: /New node shape/ }).click();
+  await page.getByRole('menuitemradio', { name: 'Checklist' }).click();
+  const box = (await page.locator('.bm-viewport').boundingBox())!;
+  await page.mouse.click(box.x + 150, box.y + 150);
+  await page.keyboard.type('Long list');
+  await page.keyboard.press('Escape');
+  await page.getByRole('button', { name: '+ Add item' }).click();
+  const item = page.getByRole('textbox', { name: 'Item 1' });
+  for (const text of ['spaced words '.repeat(30), 'x'.repeat(300)]) {
+    await item.fill(text);
+    await expect.poll(() => item.evaluate((el: HTMLTextAreaElement) => ({
+      fits: el.scrollHeight <= el.clientHeight + 1,
+      wraps: el.clientHeight > 30,
+      width: el.closest('.bm-node')!.getBoundingClientRect().width <= 321,
+    }))).toEqual({ fits: true, wraps: true, width: true });
+  }
+  await item.press('Enter');
+  await page.getByRole('textbox', { name: 'Item 2' }).fill('still editable');
+  await expect(page.getByRole('textbox', { name: 'Item 2' })).toHaveValue('still editable');
+});
+
+test('attach action rejects cycles and moves a whole subtree', async ({ page, isMobile }) => {
   await buildTree(page);
   await node(page, 'Root').click();
-  await page.getByRole('toolbar', { name: 'Selection' }).getByRole('button', { name: 'Todo list for children' }).click();
-  await page.getByRole('checkbox', { name: 'Done: B' }).check();
-  await expect(page.getByRole('treeitem', { name: /^Root/ })).toContainText('1/2');
+  await page.getByRole('toolbar', { name: 'Selection' }).getByRole('button', { name: 'Attach to another parent' }).click();
+  const dialog = page.getByRole('dialog', { name: 'Attach to another parent' });
+  const target = dialog.getByLabel('New parent');
+  await target.selectOption({ label: 'A1' });
+  await dialog.getByRole('button', { name: 'Attach', exact: true }).click();
+  await expect(dialog.getByRole('alert')).toHaveText('A node cannot be attached to itself or its descendants.');
+  await target.selectOption({ label: 'Root' });
+  await dialog.getByRole('button', { name: 'Attach', exact: true }).click();
+  await expect(dialog.getByRole('alert')).toBeVisible();
+  expect((await new AxeBuilder({ page }).analyze()).violations).toEqual([]);
+  await dialog.getByRole('button', { name: 'Cancel' }).click();
+  await expect(node(page, 'Root')).toHaveAttribute('aria-level', '1');
+  await expect(node(page, 'A1')).toHaveAttribute('aria-level', '3');
+
+  await addRoot(page, 100, 400, 'New parent');
+  await node(page, 'A').click();
+  await page.getByRole('toolbar', { name: 'Selection' }).getByRole('button', { name: 'Attach to another parent' }).click();
+  await target.selectOption({ label: 'New parent' });
+  await target.press('Tab');
+  await page.keyboard.press('Tab');
+  await page.keyboard.press('Enter');
+  await expect(dialog).toBeHidden();
+  await expect(node(page, 'A')).toHaveAttribute('aria-level', '2');
+  await expect(node(page, 'A1')).toHaveAttribute('aria-level', '3');
+  await node(page, 'New parent').click();
+  await page.keyboard.press('ArrowRight');
+  await expect(node(page, 'A')).toBeFocused();
+
+  await node(page, 'Root').click();
+  const attach = page.getByRole('toolbar', { name: 'Selection' }).getByRole('button', { name: 'Attach to another parent' });
+  if (isMobile) await attach.tap(); else await attach.click();
+  await target.selectOption({ label: 'New parent' });
+  if (isMobile) await dialog.getByRole('button', { name: 'Attach', exact: true }).tap();
+  else await dialog.getByRole('button', { name: 'Attach', exact: true }).click();
+  await expect(node(page, 'Root')).toHaveAttribute('aria-level', '2');
+  await expect(node(page, 'B')).toHaveAttribute('aria-level', '3');
+});
+
+test('new child nodes do not expose automatic todo checkboxes', async ({ page }) => {
+  await buildTree(page);
+  await node(page, 'Root').click();
+  await expect(page.getByRole('toolbar', { name: 'Selection' }).getByRole('button', { name: 'Todo list for children' })).toHaveCount(0);
+  await expect(page.getByRole('checkbox', { name: 'Done: B' })).toHaveCount(0);
+});
+
+test('links a node to another board and follows it', async ({ page, isMobile }) => {
+  await addRoot(page, 180, 160, 'Source node');
+  await page.getByRole('button', { name: /^Open boards\./ }).click();
+  const boards = page.getByRole('dialog', { name: 'Boards' });
+  await boards.getByLabel('New board name').fill('Target board');
+  await boards.getByRole('button', { name: 'Create board' }).click();
+  await addRoot(page, 180, 160, 'Destination node');
+  await page.getByRole('button', { name: /^Open boards\./ }).click();
+  await boards.getByRole('button', { name: /^Untitled board/ }).click();
+  if (isMobile) await node(page, 'Source node').tap();
+  else await node(page, 'Source node').click();
+  const action = page.getByRole('toolbar', { name: 'Selection' }).getByRole('button', { name: 'Links to other boards' });
+  if (isMobile) await action.tap(); else await action.press('Enter');
+  const dialog = page.getByRole('dialog', { name: 'Links to other boards' });
+  await dialog.getByLabel('Destination board').selectOption({ label: 'Target board' });
+  await dialog.getByLabel('Destination node').selectOption({ label: 'Destination node' });
+  const add = dialog.getByRole('button', { name: 'Add link' });
+  if (isMobile) await add.tap(); else await add.press('Enter');
+  await dialog.getByRole('button', { name: 'Close' }).click();
+  const badge = node(page, 'Source node').getByRole('button', { name: 'Links to other boards: 1' });
+  if (isMobile) await badge.tap(); else await badge.press('Enter');
+  const target = dialog.getByRole('button', { name: 'Target board / Destination node', exact: true });
+  await expect(target).toBeVisible();
+  if (isMobile) await target.tap(); else await target.press('Enter');
+  await expect(page.getByRole('button', { name: /Current board: Target board/ })).toBeVisible();
+  await expect(node(page, 'Destination node')).toHaveAttribute('aria-selected', 'true');
 });
 
 interface PngStats {
@@ -274,7 +413,7 @@ for (const theme of EXPORT_THEMES) {
 test('print view stays white-on-dark-text under every active app theme', async ({ page, context }) => {
   await buildTree(page);
   await node(page, 'Root').click();
-  await page.getByRole('toolbar', { name: 'Selection' }).getByRole('button', { name: 'Todo list for children' }).click();
+  await page.getByRole('toolbar', { name: 'Selection' }).getByRole('button', { name: 'Convert to checklist' }).click();
   await page.waitForTimeout(1000);
   const [doc] = JSON.parse(await storedDocs(page)) as { id: string; nodes: Record<string, { id: string; text: unknown }> }[];
   const root = Object.values(doc.nodes).find((n) => JSON.stringify(n.text).includes('Root'))!;

@@ -22,16 +22,21 @@ import { Toaster } from './editor-actions';
       <div class="bm-login-fields">
         <label class="bm-login-field">
           <span>{{ t('auth.username') }}</span>
-          <input id="bm-login-username" type="text" autocomplete="username" formControlName="username" maxlength="128" cdkFocusInitial />
+          <input id="bm-login-username" type="text" autocomplete="username" formControlName="username" maxlength="128" required cdkFocusInitial />
         </label>
         <label class="bm-login-field">
           <span>{{ t('auth.password') }}</span>
-          <input id="bm-login-password" type="password" autocomplete="current-password" formControlName="password" maxlength="1024" />
+          <input id="bm-login-password" type="password" autocomplete="current-password" formControlName="password" maxlength="1024" required />
         </label>
       </div>
+      @if (workspace.busy()) {
+        <p id="bm-login-help" role="status">{{ t('auth.busy') }}</p>
+      } @else if (form.invalid) {
+        <p id="bm-login-help" role="status">{{ t('auth.required') }}</p>
+      }
       <div class="bm-dialog-actions">
         <button type="button" class="bm-button" [disabled]="workspace.busy()" (click)="ref.close()">{{ t('common.cancel') }}</button>
-        <button type="submit" class="bm-button bm-primary" [disabled]="workspace.busy() || form.invalid">{{ t('auth.login') }}</button>
+        <button type="submit" class="bm-button bm-primary" [attr.aria-describedby]="workspace.busy() || form.invalid ? 'bm-login-help' : null" [disabled]="workspace.busy() || form.invalid">{{ t('auth.login') }}</button>
       </div>
     </form>
   `,
@@ -68,6 +73,9 @@ export class LoginDialog {
   imports: [Icon],
   host: { class: 'bm-account-actions', role: 'group', '[attr.aria-label]': "t('auth.account')" },
   template: `
+    @if (workspace.busy()) {
+      <span id="bm-account-busy" class="bm-account-busy" role="status">{{ t('auth.busy') }}</span>
+    }
     @if (saveInProgress()) {
       <span class="bm-account-save-progress" aria-hidden="true"><span class="bm-save-spinner"></span></span>
     }
@@ -84,12 +92,12 @@ export class LoginDialog {
         <span class="visually-hidden" role="status">{{ t('auth.localPending') }}</span>
       }
       @if (!workspace.verified()) {
-        <button type="button" class="bm-button bm-account-login bm-primary" [disabled]="workspace.busy()" (click)="login()">
+        <button type="button" class="bm-button bm-account-login bm-primary" [attr.aria-describedby]="workspace.busy() ? 'bm-account-busy' : null" [disabled]="workspace.busy()" (click)="login()">
           {{ t('auth.login') }}
         </button>
       }
     } @else {
-      <button type="button" class="bm-button bm-account-login bm-primary" [disabled]="workspace.busy()" (click)="login()">
+      <button type="button" class="bm-button bm-account-login bm-primary" [attr.aria-describedby]="workspace.busy() ? 'bm-account-busy' : null" [disabled]="workspace.busy()" (click)="login()">
         {{ t('auth.login') }}
       </button>
     }

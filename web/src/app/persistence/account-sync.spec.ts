@@ -9,6 +9,8 @@ import { AccountSync, SyncState } from './account-sync';
 import { AuthSession, CloudRequestError } from './auth-client';
 import { BoardRecord } from './board-repository';
 import { CloudBoardClient, CloudProtocolError } from './cloud-board-client';
+import { CloudFolderClient } from './cloud-folder-client';
+import { WorkspaceFolderStore } from './workspace-folders';
 
 function record(id = randomUUID(), name = 'Queued'): Omit<BoardRecord, 'revision'> {
   return { id, name, doc: createBoard(name, id), schemaVersion: SCHEMA_VERSION,
@@ -27,6 +29,7 @@ function gate() {
 describe('durable account replay', () => {
   const caches: AccountBoardCache[] = [];
   const coordinators: AccountSync[] = [];
+  const folderStores: WorkspaceFolderStore[] = [];
   function setup(account = randomUUID(), client = {
     stage: jest.fn().mockResolvedValue(undefined),
     upload: jest.fn().mockResolvedValue(undefined),
@@ -34,25 +37,349 @@ describe('durable account replay', () => {
     list: jest.fn().mockResolvedValue([]),
     load: jest.fn().mockResolvedValue(null),
     download: jest.fn(),
-  }, locks: Pick<LockManager, 'request'> | null = null) {
+  }, locks: Pick<LockManager, 'request'> | null = null, folders?: WorkspaceFolderStore) {
     const cache = new AccountBoardCache(account, 'admin');
     const states: SyncState[] = [];
     const current = jest.fn().mockResolvedValue(session(account));
     const events = new EventTarget();
     const recovered = jest.fn();
+    const folderDeleteBlocked = jest.fn();
     const changed = jest.fn().mockResolvedValue(undefined);
     const transfer = jest.fn();
+    const folderClient = {
+      list: jest.fn().mockResolvedValue([]),
+      mutate: jest.fn().mockResolvedValue('1'),
+    };
     const sync = new AccountSync(cache, {
-      current, state: (state) => states.push(state), verified: jest.fn(), client, locks, events, channel: null, recovered, changed, transfer,
+      current, state: (state) => states.push(state), verified: jest.fn(), client, locks, events, channel: null,
+      recovered, changed, transfer, folders, folderClient: folderClient as Pick<CloudFolderClient, 'list' | 'mutate'>,
+      folderDeleteBlocked,
     });
     caches.push(cache);
     coordinators.push(sync);
-    return { cache, sync, states, current, client, events, recovered, changed, transfer };
+    if (folders) folderStores.push(folders);
+    return { cache, sync, states, current, client, events, recovered, changed, transfer, folderClient, folderDeleteBlocked };
   }
   afterEach(async () => {
     await Promise.all(coordinators.splice(0).map((sync) => sync.stop()));
+    await Promise.all(folderStores.splice(0).map((folders) => folders.close()));
     await Promise.all(caches.splice(0).map((cache) => cache.close()));
     jest.useRealTimers();
+  });
+
+  it('replays the content-edit timestamp unchanged in the queued board', async () => {
+    const fixture = setup();
+    const board = record();
+    board.doc = { ...createBoard(board.name, board.id), contentEditedAt: 1234 };
+    await fixture.cache.save(board, null);
+    await fixture.sync.synchronize();
+    expect(fixture.client.commit.mock.calls[0]![0].record.doc.contentEditedAt).toBe(1234);
+    expect((await fixture.cache.load(board.id))?.doc).toMatchObject({ contentEditedAt: 1234 });
+    expect(await fixture.cache.pending()).toEqual([]);
+  });
+
+  it('resumes an interrupted offline subtree transfer at the destination before removing the source', async () => {
+    const fixture = setup();
+    const sourceId = randomUUID();
+    const destinationId = randomUUID();
+    const parentId = randomUUID();
+    const movedId = randomUUID();
+    const file = { id: randomUUID(), name: 'move.txt', mime: 'text/plain', size: 4 };
+    const source = record(sourceId, 'Source');
+    const sourceDoc = createBoard(source.name, sourceId);
+    sourceDoc.nodes[parentId] = createNode({ id: parentId });
+    sourceDoc.nodes[movedId] = createNode({ id: movedId, parentId, attachments: [file] });
+    sourceDoc.children[ROOT_KEY] = [parentId];
+    sourceDoc.children[parentId] = [movedId];
+    sourceDoc.children[movedId] = [];
+    await fixture.cache.cacheRemote({ ...source, doc: sourceDoc }, '1');
+    await fixture.cache.putAttachment(sourceId, file, new Blob(['data']), {
+      nodeId: movedId, attachments: [file],
+    });
+
+    const destination = record(destinationId, 'Extracted');
+    const destinationDoc = createBoard(destination.name, destinationId);
+    destinationDoc.nodes[movedId] = createNode({ ...sourceDoc.nodes[movedId]!, parentId: null });
+    destinationDoc.children[ROOT_KEY] = [movedId];
+    destinationDoc.children[movedId] = [];
+    const remaining = createBoard(source.name, sourceId);
+    await fixture.cache.saveBatch([
+      { record: { ...destination, doc: destinationDoc }, expectedRevision: null },
+      { record: { ...source, doc: remaining }, expectedRevision: 1 },
+    ], [{
+      sourceBoardId: sourceId, sourceId: file.id, boardId: destinationId, meta: file,
+      context: { nodeId: movedId, attachments: [file] },
+    }]);
+
+    const order: string[] = [];
+    fixture.client.stage.mockImplementation(async () => { order.push('stage'); });
+    fixture.client.upload.mockImplementation(async () => { order.push('upload'); });
+    fixture.client.commit.mockImplementationOnce(async (operation) => {
+      order.push(`commit:${operation.boardId}`);
+      throw new TypeError('connection lost after destination upload');
+    }).mockImplementation(async (operation) => {
+      order.push(`commit:${operation.boardId}`);
+      return operation.boardId === destinationId ? '1' : '2';
+    });
+
+    await fixture.sync.synchronize();
+    expect(order).toEqual(['stage', 'upload', `commit:${destinationId}`]);
+    expect((await fixture.cache.pending(10)).map((operation) => operation.boardId)).toEqual([destinationId, sourceId]);
+    expect((await fixture.cache.load(sourceId))?.doc).toMatchObject({ nodes: {} });
+    expect((await fixture.cache.load(destinationId))?.doc).toMatchObject({ nodes: { [movedId]: { parentId: null } } });
+    expect((await fixture.cache.getAttachment(destinationId, file.id))?.size).toBe(file.size);
+
+    await fixture.sync.synchronize();
+    expect(order).toEqual([
+      'stage', 'upload', `commit:${destinationId}`, `commit:${destinationId}`, `commit:${sourceId}`,
+    ]);
+    expect(await fixture.cache.pending()).toEqual([]);
+    expect(fixture.states.at(-1)).toBe('idle');
+  });
+
+  it('replays offline folder operations in order and reuses a mutation ID after a lost response', async () => {
+    const accountId = randomUUID();
+    const folders = new WorkspaceFolderStore({ kind: 'account', accountId });
+    const fixture = setup(accountId, undefined, null, folders);
+    const folder = await folders.create('Projects');
+    await folders.placeBoard('board', folder.id);
+    const queued = await folders.pending();
+    fixture.folderClient.mutate.mockRejectedValueOnce(new TypeError('network unavailable'))
+      .mockResolvedValueOnce('1').mockResolvedValueOnce('1');
+    fixture.folderClient.list.mockImplementation(async () => folders.list());
+    fixture.client.list.mockResolvedValue([{
+      id: 'board', name: 'Board', revision: '1', updatedAt: 1, deletedAt: null,
+      folderId: folder.id, folderRevision: '1',
+    }]);
+
+    await fixture.sync.synchronize();
+    expect(fixture.states.at(-1)).toBe('retrying');
+    expect((await folders.pending())[0]).toMatchObject({
+      id: queued[0]!.id, state: 'sending', mutationId: queued[0]!.mutationId,
+    });
+
+    await fixture.sync.synchronize();
+    expect(fixture.folderClient.mutate.mock.calls.map(([operation]) => [
+      operation.kind, operation.mutationId, operation.expectedRevision,
+    ])).toEqual([
+      ['create', queued[0]!.mutationId, null],
+      ['create', queued[0]!.mutationId, null],
+      ['place', queued[1]!.mutationId, '0'],
+    ]);
+    expect(await folders.pending()).toEqual([]);
+    expect(await folders.boardFolder('board')).toBe(folder.id);
+    expect(fixture.states.at(-1)).toBe('idle');
+  });
+
+  it('synchronizes contained board deletions before the recursive folder delete', async () => {
+    const accountId = randomUUID();
+    const folders = new WorkspaceFolderStore({ kind: 'account', accountId });
+    const fixture = setup(accountId, undefined, null, folders);
+    const board = record();
+    await fixture.cache.cacheRemote(board, '1');
+    const folder = await folders.create('Projects');
+    const create = (await folders.pending())[0]!;
+    await folders.begin(create.id);
+    await folders.acknowledge(create.id, '1');
+    await folders.placeBoard(board.id, folder.id);
+    const placement = (await folders.pending())[0]!;
+    await folders.begin(placement.id);
+    await folders.acknowledge(placement.id, '1');
+
+    await fixture.cache.delete(board.id);
+    await folders.delete(folder.id);
+    fixture.client.commit.mockResolvedValue('2');
+    fixture.folderClient.mutate.mockRejectedValueOnce(new TypeError('lost folder delete response'))
+      .mockResolvedValueOnce('2');
+    fixture.client.list.mockResolvedValue([]);
+    fixture.folderClient.list.mockResolvedValue([]);
+    await fixture.sync.synchronize();
+
+    expect(fixture.client.commit).toHaveBeenCalledTimes(1);
+    expect(fixture.folderClient.mutate).toHaveBeenCalledTimes(1);
+    expect((await folders.pending())[0]).toMatchObject({ kind: 'delete', state: 'sending' });
+    await fixture.sync.synchronize();
+    expect(fixture.folderClient.mutate).toHaveBeenCalledTimes(2);
+    expect(fixture.folderClient.mutate.mock.calls[0]![0]).toMatchObject({
+      kind: 'delete', folderId: folder.id, expectedRevision: '1',
+    });
+    expect(fixture.folderClient.mutate.mock.calls[1]![0].mutationId)
+      .toBe(fixture.folderClient.mutate.mock.calls[0]![0].mutationId);
+    expect(fixture.client.commit.mock.invocationCallOrder[0])
+      .toBeLessThan(fixture.folderClient.mutate.mock.invocationCallOrder[0]!);
+    expect(await folders.pending()).toEqual([]);
+    expect(await folders.list()).toEqual([]);
+  });
+
+  it('cancels a stale folder deletion when a remote board edit arrives and preserves its attachment', async () => {
+    const accountId = randomUUID();
+    const folders = new WorkspaceFolderStore({ kind: 'account', accountId });
+    const fixture = setup(accountId, undefined, null, folders);
+    const board = record();
+    const doc = createBoard(board.name, board.id);
+    const attachment = { id: randomUUID(), name: 'notes.txt', mime: 'text/plain', size: 4 };
+    doc.nodes['node'] = createNode({ id: 'node', attachments: [attachment] });
+    doc.children[ROOT_KEY] = ['node'];
+    const original = { ...board, doc };
+    await fixture.cache.cacheRemote(original, '1');
+    await fixture.cache.putAttachment(board.id, attachment, new Blob(['keep']), {
+      nodeId: 'node', attachments: [attachment],
+    });
+
+    const folder = await folders.create('Projects');
+    const create = (await folders.pending())[0]!;
+    await folders.begin(create.id);
+    await folders.acknowledge(create.id, '1');
+    await folders.placeBoard(board.id, folder.id);
+    const placement = (await folders.pending())[0]!;
+    await folders.begin(placement.id);
+    await folders.acknowledge(placement.id, '1');
+
+    await fixture.cache.delete(board.id);
+    await folders.delete(folder.id);
+    const remoteDoc = structuredClone(doc);
+    remoteDoc.nodes['node']!.color = 'violet';
+    fixture.client.commit.mockRejectedValueOnce(new CloudRequestError(409, 'REVISION_CONFLICT'))
+      .mockResolvedValue('3');
+    fixture.client.load.mockResolvedValue({ record: { ...original, doc: remoteDoc }, revision: '2' });
+    fixture.client.list.mockResolvedValue([{
+      id: board.id, name: board.name, revision: '2', updatedAt: 2, deletedAt: null,
+      folderId: folder.id, folderRevision: '1',
+    }]);
+    fixture.folderClient.mutate.mockRejectedValueOnce(new CloudRequestError(409, 'FOLDER_NOT_EMPTY'));
+    fixture.folderClient.list.mockResolvedValue([folder]);
+
+    await fixture.sync.synchronize();
+    expect(await folders.pending()).toEqual([]);
+    expect(await folders.list()).toEqual([folder]);
+    expect(fixture.folderClient.mutate).toHaveBeenCalledTimes(1);
+    expect(fixture.folderDeleteBlocked).toHaveBeenCalledTimes(1);
+    expect((await fixture.cache.load(board.id))?.doc).toMatchObject({
+      nodes: { node: { color: 'violet', attachments: [attachment] } },
+    });
+    const conflictCopy = (await fixture.cache.list()).find((summary) => summary.id !== board.id);
+    expect(conflictCopy).toBeDefined();
+    const copy = await fixture.cache.load(conflictCopy!.id);
+    const copiedAttachment = copy?.doc.nodes['node']?.attachments?.[0];
+    expect(copiedAttachment).toBeDefined();
+    expect(await (await fixture.cache.getAttachment(copy!.id, copiedAttachment!.id))?.text()).toBe('keep');
+  });
+
+  it('rebases concurrent board placement changes against the latest server revision', async () => {
+    const accountId = randomUUID();
+    const folders = new WorkspaceFolderStore({ kind: 'account', accountId });
+    const fixture = setup(accountId, undefined, null, folders);
+    const folder = await folders.create('Projects');
+    const create = (await folders.pending())[0]!;
+    await folders.begin(create.id);
+    await folders.acknowledge(create.id, '1');
+    await folders.placeBoard('board', folder.id);
+
+    let remotePlacement = { folderId: null as string | null, revision: '2' };
+    const remoteFolder = { ...folder, serverRevision: '1' };
+    fixture.folderClient.list.mockResolvedValue([remoteFolder]);
+    fixture.client.list.mockImplementation(async () => [{
+      id: 'board', name: 'Board', revision: '1', updatedAt: 1, deletedAt: null,
+      folderId: remotePlacement.folderId, folderRevision: remotePlacement.revision,
+    }]);
+    fixture.folderClient.mutate.mockRejectedValueOnce(new CloudRequestError(409, 'REVISION_CONFLICT'))
+      .mockImplementationOnce(async (operation) => {
+        remotePlacement = { folderId: operation.destinationFolderId ?? null, revision: '3' };
+        return '3';
+      });
+
+    await fixture.sync.synchronize();
+    const [original, retried] = fixture.folderClient.mutate.mock.calls.map(([operation]) => operation);
+    expect(original).toMatchObject({ kind: 'place', expectedRevision: '0', destinationFolderId: folder.id });
+    expect(retried).toMatchObject({ kind: 'place', expectedRevision: '2', destinationFolderId: folder.id });
+    expect(retried?.mutationId).not.toBe(original?.mutationId);
+    expect(await folders.pending()).toEqual([]);
+    expect(await folders.boardFolder('board')).toBe(folder.id);
+    expect(fixture.states.at(-1)).toBe('idle');
+  });
+
+  it('retries independent node edits against the newer revision after a conflict', async () => {
+    const fixture = setup();
+    const board = record();
+    const doc = createBoard(board.name, board.id);
+    doc.nodes['node'] = createNode({ id: 'node' });
+    doc.children[ROOT_KEY] = ['node'];
+    const original = { ...board, doc };
+    await fixture.cache.cacheRemote(original, '1');
+    const local = structuredClone(doc);
+    local.nodes['node']!.color = 'violet';
+    await fixture.cache.save({ ...original, doc: local }, 1);
+    const remote = structuredClone(doc);
+    remote.nodes['node']!.emoji = 'A';
+    fixture.client.load.mockResolvedValue({ record: { ...original, doc: remote }, revision: '2' });
+    fixture.client.commit.mockRejectedValueOnce(new CloudRequestError(409, 'REVISION_CONFLICT'))
+      .mockResolvedValueOnce('3');
+    await fixture.sync.synchronize();
+    const retry = fixture.client.commit.mock.calls[1]![0];
+    expect(retry.expectedRevision).toBe('2');
+    expect(retry.record.doc.nodes['node']).toMatchObject({ color: 'violet', emoji: 'A' });
+    expect(await fixture.cache.pending()).toEqual([]);
+    expect(fixture.recovered).not.toHaveBeenCalled();
+    expect(fixture.states.at(-1)).toBe('idle');
+  });
+
+  it('uploads the local file after merging a remote attachment addition', async () => {
+    const fixture = setup();
+    const board = record();
+    const doc = createBoard(board.name, board.id);
+    doc.nodes['node'] = createNode({ id: 'node' });
+    doc.children[ROOT_KEY] = ['node'];
+    const original = { ...board, doc };
+    await fixture.cache.cacheRemote(original, '1');
+    const mine = { id: randomUUID(), name: 'mine.txt', mime: 'text/plain', size: 3 };
+    const theirs = { id: randomUUID(), name: 'theirs.txt', mime: 'text/plain', size: 4 };
+    await fixture.cache.putAttachment(board.id, mine, new Blob(['abc']), { nodeId: 'node', attachments: [] });
+    const local = structuredClone(doc);
+    local.nodes['node']!.attachments = [mine];
+    await fixture.cache.save({ ...original, doc: local }, 1);
+    const remote = structuredClone(doc);
+    remote.nodes['node']!.attachments = [theirs];
+    fixture.client.load.mockResolvedValue({ record: { ...original, doc: remote }, revision: '2' });
+    fixture.client.commit.mockRejectedValueOnce(new CloudRequestError(409, 'REVISION_CONFLICT'))
+      .mockResolvedValueOnce('3');
+    await fixture.sync.synchronize();
+    const retry = fixture.client.commit.mock.calls[1]![0];
+    expect(retry.expectedRevision).toBe('2');
+    expect(retry.record.doc.nodes['node'].attachments.map((file: { id: string }) => file.id).sort())
+      .toEqual([mine.id, theirs.id].sort());
+    expect(fixture.client.upload).toHaveBeenCalledTimes(1);
+    expect(fixture.client.upload.mock.calls[0]![2]).toEqual(mine);
+    expect(await (await fixture.cache.getAttachment(board.id, mine.id))?.text()).toBe('abc');
+    expect(await fixture.cache.pending()).toEqual([]);
+  });
+
+  it('upgrades a definitively rejected old todo mutation without losing the outbox or attachment', async () => {
+    const fixture = setup();
+    const board = record();
+    const doc = createBoard(board.name, board.id);
+    doc.nodes['parent'] = createNode({ id: 'parent', todo: true });
+    const file = { id: randomUUID(), name: 'keep.txt', mime: 'text/plain', size: 3 };
+    doc.nodes['child'] = createNode({ id: 'child', parentId: 'parent', checked: true, attachments: [file] });
+    doc.children[ROOT_KEY] = ['parent'];
+    doc.children['parent'] = ['child'];
+    await fixture.cache.putAttachment(board.id, file, new Blob(['abc']), { nodeId: 'child', attachments: [] });
+    await fixture.cache.save({ ...board, doc, schemaVersion: 3 }, null);
+    const frozen = await fixture.cache.beginMutation((await fixture.cache.pending())[0]!.id);
+    fixture.client.commit.mockRejectedValueOnce(new CloudRequestError(422, 'MIGRATION_REQUIRED'))
+      .mockResolvedValueOnce('1');
+    await fixture.sync.synchronize();
+    const first = fixture.client.commit.mock.calls[0]![0];
+    const retry = fixture.client.commit.mock.calls[1]![0];
+    expect(first.mutationId).toBe(frozen.mutationId);
+    expect(first.record.schemaVersion).toBe(3);
+    expect(retry.mutationId).not.toBe(frozen.mutationId);
+    expect(retry.record.schemaVersion).toBe(SCHEMA_VERSION);
+    expect(retry.record.doc.children[ROOT_KEY]).toHaveLength(2);
+    expect(retry.record.doc.nodes['child'].attachments).toEqual([file]);
+    expect((await fixture.cache.getAttachment(board.id, file.id))?.size).toBe(3);
+    expect((await fixture.cache.load(board.id))?.schemaVersion).toBe(SCHEMA_VERSION);
+    expect(await fixture.cache.pending()).toEqual([]);
+    expect(fixture.states.at(-1)).toBe('idle');
   });
 
   it('replays a lost create acknowledgement with identical identity/payload after reload, without clearing newer edits', async () => {
@@ -106,6 +433,54 @@ describe('durable account replay', () => {
     expect(second.client.commit).not.toHaveBeenCalled();
     expect(second.states.at(-1)).toBe('idle');
     expect(await second.cache.pending()).toEqual([]);
+  });
+
+  it('rechecks a changed browser session and retries only for the same account', async () => {
+    const fixture = setup();
+    const original = session(fixture.cache.accountId);
+    const renewed = session(fixture.cache.accountId);
+    fixture.current.mockResolvedValueOnce(original).mockResolvedValue(renewed);
+    fixture.client.commit.mockRejectedValueOnce(new CloudRequestError(401, 'SESSION_CHANGED'));
+    await fixture.cache.save(record(), null);
+    await fixture.sync.synchronize();
+    expect(fixture.states.at(-1)).toBe('retrying');
+    expect(await fixture.cache.pending()).toHaveLength(1);
+    await fixture.sync.synchronize();
+    expect(fixture.states.at(-1)).toBe('idle');
+    expect(await fixture.cache.pending()).toEqual([]);
+    expect(fixture.client.commit.mock.calls[1]![0]).toEqual(fixture.client.commit.mock.calls[0]![0]);
+    expect(fixture.client.commit.mock.calls[1]![1]).toEqual(renewed);
+  });
+
+  it.each(['missing', 'different'] as const)('locks when a changed session is %s', async (kind) => {
+    const fixture = setup();
+    fixture.current.mockResolvedValueOnce(session(fixture.cache.accountId))
+      .mockResolvedValueOnce(kind === 'missing' ? null : session(randomUUID()));
+    fixture.client.commit.mockRejectedValueOnce(new CloudRequestError(401, 'SESSION_CHANGED'));
+    await fixture.cache.save(record(), null);
+    await fixture.sync.synchronize();
+    expect(fixture.states.at(-1)).toBe('auth-required');
+    expect(await fixture.cache.pending()).toHaveLength(1);
+  });
+
+  it('does not retry indefinitely when the reported session has not changed', async () => {
+    const fixture = setup();
+    fixture.current.mockResolvedValue(session(fixture.cache.accountId));
+    fixture.client.commit.mockRejectedValueOnce(new CloudRequestError(401, 'SESSION_CHANGED'));
+    await fixture.cache.save(record(), null);
+    await fixture.sync.synchronize();
+    expect(fixture.states.at(-1)).toBe('error');
+    expect(await fixture.cache.pending()).toHaveLength(1);
+  });
+
+  it('retains pending work when session revalidation is temporarily offline', async () => {
+    const fixture = setup();
+    fixture.current.mockResolvedValueOnce(session(fixture.cache.accountId)).mockRejectedValueOnce(new TypeError('offline'));
+    fixture.client.commit.mockRejectedValueOnce(new CloudRequestError(401, 'SESSION_CHANGED'));
+    await fixture.cache.save(record(), null);
+    await fixture.sync.synchronize();
+    expect(fixture.states.at(-1)).toBe('retrying');
+    expect(await fixture.cache.pending()).toHaveLength(1);
   });
 
   it('uses the account-specific Web Lock as well as a recoverable lease', async () => {
@@ -367,20 +742,22 @@ describe('durable account replay', () => {
     expect(fixture.client.commit).not.toHaveBeenCalled();
   });
 
-  it('recovers a rejected content commit, then uploads only the separate copy', async () => {
+  it('recovers a rejected content commit, then uploads the recovery copy and timestamp-resolved board', async () => {
     const fixture = setup();
     const base = record();
     await fixture.cache.cacheRemote(base, '1');
     const local = record(base.id, 'Device A');
     await fixture.cache.save(local, 1);
-    fixture.client.commit.mockRejectedValueOnce(new CloudRequestError(409, 'REVISION_CONFLICT')).mockResolvedValueOnce('1');
+    fixture.client.commit.mockRejectedValueOnce(new CloudRequestError(409, 'REVISION_CONFLICT'))
+      .mockResolvedValueOnce('1').mockResolvedValueOnce('3');
     fixture.client.load.mockResolvedValue({ record: record(base.id, 'Device B'), revision: '2' });
     await fixture.sync.synchronize();
     expect(fixture.recovered).toHaveBeenCalledWith({ name: 'Device A conflict copy', deletion: false });
     expect((await fixture.cache.load(base.id))?.name).toBe('Device B');
-    expect(fixture.client.commit.mock.calls).toHaveLength(2);
+    expect(fixture.client.commit.mock.calls).toHaveLength(3);
     expect(fixture.client.commit.mock.calls[1]![0]).toMatchObject({ expectedRevision: null });
     expect(fixture.client.commit.mock.calls[1]![0].boardId).not.toBe(base.id);
+    expect(fixture.client.commit.mock.calls[2]![0]).toMatchObject({ boardId: base.id, expectedRevision: '2' });
     expect(await fixture.cache.pending()).toEqual([]);
   });
 
@@ -421,7 +798,7 @@ describe('durable account replay', () => {
     await fixture.sync.synchronize();
     expect(fixture.states.at(-1)).toBe('policy-error');
     expect((await fixture.cache.list()).map((board) => board.name).sort()).toEqual(['Local work conflict copy', 'Remote work']);
-    expect(await fixture.cache.pending()).toHaveLength(1);
+    expect(await fixture.cache.pending()).toHaveLength(2);
   });
 
   it('does not label malformed acknowledgements successful', async () => {

@@ -22,6 +22,7 @@ export function lockableRepository(repository: BoardRepository): { repository: B
       list: guarded(repository.list.bind(repository)),
       load: guarded(repository.load.bind(repository)),
       save: guarded(repository.save.bind(repository)),
+      saveBatch: guarded(repository.saveBatch.bind(repository)),
       delete: guarded(repository.delete.bind(repository)),
       putAttachment: guarded(repository.putAttachment.bind(repository)),
       ...(repository.copyAttachment ? { copyAttachment: guarded(repository.copyAttachment.bind(repository)) } : {}),

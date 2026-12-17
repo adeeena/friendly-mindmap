@@ -1,4 +1,5 @@
-import { ChangeDetectionStrategy, Component, computed, inject, signal } from '@angular/core';
+import { ChangeDetectionStrategy, Component, DestroyRef, computed, inject, signal } from '@angular/core';
+import { DOCUMENT } from '@angular/common';
 import { Dialog, DialogRef } from '@angular/cdk/dialog';
 import { APP_INFO } from '../app-info';
 import { LANGUAGES, MessageKey, t } from '../i18n';
@@ -40,7 +41,7 @@ interface CachedRow {
     </div>
     <div class="bm-set-body">
       <div class="bm-set-side">
-        <div role="tablist" aria-orientation="vertical" [attr.aria-label]="t('settings.title')" (keydown)="onTabKey($event)">
+        <div role="tablist" [attr.aria-orientation]="compact() ? 'horizontal' : 'vertical'" [attr.aria-label]="t('settings.title')" (keydown)="onTabKey($event)">
           @for (item of tabs(); track item.id) {
             <button
               type="button"
@@ -127,8 +128,16 @@ export class SettingsDialog {
   private readonly dialog = inject(Dialog);
   private readonly toaster = inject(Toaster);
   protected readonly rows = signal<CachedRow[]>([]);
+  protected readonly compact = signal(false);
 
   constructor() {
+    const media = inject(DOCUMENT).defaultView?.matchMedia?.('(max-width: 560px)');
+    if (media) {
+      const update = () => this.compact.set(media.matches);
+      update();
+      media.addEventListener('change', update);
+      inject(DestroyRef).onDestroy(() => media.removeEventListener('change', update));
+    }
     void this.refresh();
   }
 
@@ -162,7 +171,8 @@ export class SettingsDialog {
   }
 
   protected onTabKey(e: KeyboardEvent): void {
-    const step = e.key === 'ArrowDown' ? 1 : e.key === 'ArrowUp' ? -1 : 0;
+    const step = e.key === (this.compact() ? 'ArrowRight' : 'ArrowDown') ? 1
+      : e.key === (this.compact() ? 'ArrowLeft' : 'ArrowUp') ? -1 : 0;
     if (!step) return;
     e.preventDefault();
     const tabs = this.tabs();

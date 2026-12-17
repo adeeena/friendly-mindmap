@@ -1,6 +1,6 @@
 import { BoardDoc, Camera, SCHEMA_VERSION, createId } from '../core/model';
-import { validateBoardDoc, validateCamera } from '../core/validate';
 import { BoardRecord, BoardRepository, RevisionConflictError, WorkspaceIdentity } from './board-repository';
+import { migrateBoard } from './migrations';
 
 type Snapshot = Omit<BoardRecord, 'revision'> & { doc: BoardDoc; camera: Camera };
 
@@ -35,15 +35,15 @@ function parse(key: string, raw: string): RecoveryEntry {
   }
   const record = value['record'];
   if (typeof record['id'] !== 'string' || !record['id'] || typeof record['name'] !== 'string' ||
-      record['schemaVersion'] !== SCHEMA_VERSION || typeof record['updatedAt'] !== 'number' ||
+      typeof record['schemaVersion'] !== 'number' || !Number.isInteger(record['schemaVersion']) ||
+      record['schemaVersion'] < 1 || record['schemaVersion'] > SCHEMA_VERSION || typeof record['updatedAt'] !== 'number' ||
       !Number.isFinite(record['updatedAt'])) throw new Error('Unsupported local recovery snapshot');
   const rawCamera = record['camera'];
   if (!object(rawCamera) || !['x', 'y', 'zoom'].every((field) =>
     typeof rawCamera[field] === 'number' && Number.isFinite(rawCamera[field]))) {
     throw new Error('Invalid recovery camera');
   }
-  const doc = validateBoardDoc(record['doc']);
-  const camera = validateCamera(record['camera']);
+  const { doc, camera } = migrateBoard(record);
   if (doc.id !== record['id'] || doc.name !== record['name']) throw new Error('Recovery snapshot identity mismatch');
   return {
     key, sequence: value['sequence'], recoveryId: value['recoveryId'], baseRevision: value['baseRevision'],
@@ -56,9 +56,11 @@ function encode(entry: RecoveryEntry): string {
 }
 
 function sameSnapshot(record: BoardRecord, snapshot: Snapshot): boolean {
-  return record.schemaVersion === snapshot.schemaVersion && record.name === snapshot.name &&
-    JSON.stringify(validateBoardDoc(record.doc)) === JSON.stringify(snapshot.doc) &&
-    JSON.stringify(validateCamera(record.camera)) === JSON.stringify(snapshot.camera);
+  if (record.schemaVersion > SCHEMA_VERSION) return false;
+  const board = migrateBoard(record);
+  return record.name === snapshot.name &&
+    JSON.stringify(board.doc) === JSON.stringify(snapshot.doc) &&
+    JSON.stringify(board.camera) === JSON.stringify(snapshot.camera);
 }
 
 /** Synchronous write-ahead snapshots bridge browser termination before IndexedDB commits. */

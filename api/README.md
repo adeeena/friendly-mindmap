@@ -197,7 +197,8 @@ and platform. Run it with `npm run build`, then
 
 - `GET /api/boards`: account-owned board summaries ordered by modification time.
   Add `?includeDeleted=true` to receive deletion tombstones for offline sync.
-  Summary fields are `id`, `name`, `revision`, `updatedAt`, and nullable `deletedAt`.
+  Summary fields are `id`, `name`, `revision`, `updatedAt`, nullable `deletedAt`,
+  nullable `folderId`, and `folderRevision`.
 - `GET /api/boards/:id`: current `id`, `name`, `revision`, `contentRevision`,
   `updatedAt`, `schemaVersion`, `doc` and `camera`. Foreign or missing boards
   both return 404, including when requested by an admin.
@@ -210,7 +211,7 @@ and platform. Run it with `npm run build`, then
 {
   "mutationId": "f094d3e2-0177-4ab9-946f-e3ecbcf6cf8b",
   "expectedRevision": null,
-  "schemaVersion": 2,
+  "schemaVersion": 4,
   "doc": {
     "id": "bf3f8f6e-be54-4be6-b983-ea76ebf36c55",
     "name": "Example",
@@ -232,12 +233,66 @@ The response contains `id`, decimal-string `revision`, decimal-string
 revision without creating content history; unchanged snapshots advance neither.
 Current attachment references must already point to finalized, owner/board-bound
 file metadata and obey current role policy; forged/missing metadata is rejected.
+Compatible legacy writes retain their submitted schema version. An older client
+cannot overwrite a board saved with a newer schema; a legacy write that needs a
+content-changing migration is rejected with `MIGRATION_REQUIRED` after checking
+existing receipts. Updated clients migrate the rejected snapshot and retry with
+a new mutation identity. A retry of an
+already acknowledged mutation can still retrieve its receipt after an API schema
+upgrade.
+
+### Board schema rollout and rollback
+
+Schema 3 adds optional `doc.references` (keyed by reference ID, with `id`,
+`from`, `boardId`, and `nodeId`), `doc.editStamps` (keyed by edit unit, with
+`timestamp` and `writerId`), and `doc.contentEditedAt` (milliseconds since the
+epoch). Missing legacy edit times are unknown, not server save times. These fields
+are stored with the board JSON; no database migration is needed for them.
+Schema 4 converts legacy child-todo lists into separate checklist copies while
+retaining the original nodes.
+
+Deploy the schema-aware API before clients that write schema 4. Compatible
+older clients may continue writing older-schema boards, but cannot overwrite
+newer-schema boards. Clients retain pending offline work and retry frozen mutation
+identities; the API recognizes receipts created before the upgrade. If a
+client reports an unsupported schema or a paused queue, update the client and
+keep its local cache and recovery data rather than clearing them.
+
+Do not roll back to an older API or client while upgraded boards, offline queues,
+or recovery journals exist: an older writer may discard fields it does not
+understand. Retain database, object-storage, and device backups and use a
+compatible forward fix or a separately verified downgrade before allowing older
+writers. No automatic downgrade is provided.
 
 - `DELETE /api/boards/:id` with `{ "mutationId": "<uuid>",
   "expectedRevision": "<revision>" }`: delete only the revision explicitly
   confirmed by the client. The response includes `id`, the new `revision` and
   `deletedAt`. Content/history access is removed; the minimal board tombstone
   remains to prevent stale offline recreation.
+
+### Workspace folder API
+
+Folders belong to the authenticated account and are stored independently from
+board content. `GET /api/folders` returns active folders with their parent,
+revision, and update time. `POST /api/folders` creates a folder using
+`mutationId`, client-generated `id`, `name`, and nullable `parentId`.
+`PATCH /api/folders/:id` renames or moves a folder using `mutationId` and the
+exact `expectedRevision`; ancestor checks reject cycles.
+`DELETE /api/folders/:id` recursively soft-deletes an empty folder hierarchy
+with an idempotent mutation ID and exact root revision. The endpoint rejects
+deletion while any active board remains in the subtree; clients delete boards
+through the existing board deletion safeguards first.
+Folder creation and moves serialize against other hierarchy changes for the
+same account so concurrent requests cannot commit a cycle.
+
+`PUT /api/boards/:id/folder` moves a board to a folder or the workspace root
+using `{ "mutationId": "<uuid>", "expectedRevision": "<folderRevision>",
+"folderId": "<uuid-or-null>" }`. Folder placement has its own revision and
+does not change board content, board revision, edit time, or content history.
+All mutations are owner-scoped and idempotent; stale revisions return
+`REVISION_CONFLICT`. Existing boards with no placement are at the workspace
+root. The web client persists folder operations locally and replays them
+through these endpoints after reconnecting.
 
 Generate a new mutation UUID for each logical change and reuse it unchanged
 when retrying after a network failure. The server transaction stores a

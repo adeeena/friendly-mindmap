@@ -27,6 +27,70 @@ New guest/basic attachments are limited to 5 MiB per file and one per block;
 admin accounts have no application size or count limit (large files are sent in
 resumable parts). Existing over-limit local files stay readable and exportable.
 
+### Board list
+
+Boards are sorted by name by default. In the Boards dialog, choose **Sort
+boards** to order them by oldest or newest content edit instead. Boards without
+a known edit date appear last in date order and show **Last edit: unavailable**;
+older boards remain unknown until edited. Moving the camera does not change
+the content-edit date. Dates use the editing device's clock, which may be
+incorrect or differ from another device's clock.
+
+### Folders
+
+In the Boards dialog, create folders and choose a parent to nest them. Use the
+folder controls to rename or move a folder, expand or collapse its contents,
+and place boards in a folder or back at the workspace root. Folder names are
+alphabetical within each parent; board sorting applies independently within
+each folder and at the root.
+
+Folder changes are saved locally. In an account workspace they are queued for
+the cloud and replayed after reconnect; guest folders remain local to this
+browser and are not uploaded. Existing boards without a folder are shown at
+the root. Deleting a folder asks for confirmation that includes its nested
+folder and board counts. In guest workspaces, contained boards and folders are
+deleted locally after confirmation. In account workspaces, the client queues
+board deletions first and only removes the folder hierarchy after the cloud
+confirms it is empty; interrupted or offline work remains queued on this device.
+If another device adds or moves a board into the folder meanwhile, the server
+blocks the deletion, the client refreshes the hierarchy, and you are asked to
+review and confirm again. The folder and its boards remain available.
+Folder organization is workspace metadata: guest and account trees are isolated,
+accounts see only their own folders, and board exports do not include folder
+placement.
+
+### Node organization and links
+
+Select a node and choose **Attach to another parent** to move it and its
+descendants under another node on the same board. A node cannot be attached to
+itself or one of its descendants.
+
+For a non-root node, choose **Move subtree to a new board** and confirm the new
+board name. The selected node becomes a root, and its descendants, notes,
+checklists, attachments, and internal links move with it. Local board and file
+updates are saved together; account workspaces queue the destination and its
+files before the source removal, so interrupted synchronization can resume
+without deleting the only copy. If required file bytes are unavailable or the
+destination cannot be saved, the source subtree remains unchanged.
+
+Choose **Links to other boards** on a selected node to add or remove a link to
+another board and node in the current workspace. Existing links also appear as
+a badge on the node; open the badge and select a destination to follow it.
+Unavailable destinations remain listed rather than being removed. When a
+subtree moves, links within it remain internal; links crossing the boundary and
+other boards' links to moved nodes are updated as workspace-scoped references.
+
+### Checklists
+
+Older boards with child-todo lists open with a separate checklist next to each
+former todo parent. Its items copy the direct children's titles and checked
+states; the original children, descendants, notes, files, and links remain in
+place. Opening or importing the same board again does not add another copy.
+New children no longer receive automatic checkboxes.
+
+To leave checklist mode, select a checklist and choose **Convert checklist to
+text**. Its title and items remain as plain text with `[x]` or `[ ]` markers.
+
 ### Save, Export and Import
 
 | Action | Shortcut | What it does |
@@ -35,15 +99,14 @@ resumable parts). Existing over-limit local files stay readable and exportable.
 | **Load** | Ctrl/Cmd+O | Imports a `.bmm.json` / `.bmm.zip` file as a new board in the active workspace (staged: files are written before the board is published). |
 | **Export** | — | Toolbar *Export*, the Boards dialog or the palette: download JSON, a ZIP with embedded files, Mermaid, an image or a checklist. |
 
-Saving shows a brief toast and the toolbar stays quiet afterwards. Cloud success
-is only announced after the board and its files were acknowledged by the server;
-offline, expired-session, conflict and policy outcomes say *saved on this device
-only* and leave a persistent banner with the next step. If saving to the device
+Successful saves do not show a toast. Cloud acknowledgement covers the board
+and its files; when a save is pending or requires attention, the application
+explains that the work remains on this device. If saving to the device
 fails, use **Export** to keep a copy. Exporting a ZIP stops with an explicit
 message when file bytes are not available (for example offline), instead of
 silently omitting files. Imports respect the same attachment policy as the
 active role; a cloud import silently drops nothing—files without bytes are
-listed in a warning. Native import/export is limited to 50 MiB of decompressed
+listed in a warning. Native import/export is limited to 128 MiB of decompressed
 content.
 
 ### Offline use, sync and recovery
@@ -52,10 +115,11 @@ After a cloud workspace has been opened once, the application shell and the
 cached boards load offline. Edit, create, rename, duplicate and delete boards
 offline; changes and file bytes stay on the device and synchronize
 automatically after reconnecting, reloading or logging in again with the same
-account. Conflicts never overwrite either side: your local version becomes a
-clearly named conflict copy with its files, and a persistent notice explains
-it. Files that were never downloaded to this device are marked *In the cloud,
-not downloaded* and download when opened or exported while online.
+account. Independent field edits on existing nodes can merge automatically;
+other conflicts preserve your local version as a clearly named conflict copy
+with its files and a persistent notice. Files that were never downloaded to
+this device are marked *In the cloud, not downloaded* and download when opened
+or exported while online.
 
 Cache privacy: the account cache is a separate, unencrypted IndexedDB database
 on the device. Logging out (or an expired session) locks it in every open tab,
@@ -95,6 +159,23 @@ direction · M minimap · Ctrl/Cmd+Z undo · Ctrl/Cmd+Shift+Z or Ctrl/Cmd+Y redo
 tooltips list their shortcut and appear on keyboard focus as well as hover.
 Minimap and tag/filter controls sit at the bottom-left; the tag popover opens
 next to its button, flips on collision and returns focus there on Escape.
+
+### Organizing nodes and checklists
+
+On a touchscreen, select a node and tap its **Add child** handle to create a
+child. To connect two nodes, choose **New connection** and drag from one node to
+the other; **Fit to screen** can bring both into view first.
+Automated mobile-browser tests simulate a reduced visual viewport. Keyboard
+appearance, dismissal, and rotation on physical iOS and Android devices have
+not been verified.
+Select one node and choose **Attach to another parent** in the selection toolbar
+to move it and its descendants under another node. A node cannot be attached to
+itself or one of its descendants.
+
+Checklist items wrap while editing. To turn a checklist into a regular node,
+select it and choose **Convert checklist to text**. The resulting text keeps the
+title and ordered items, using `[x]` for checked items and `[ ]` for unchecked
+items. Undo restores the checklist.
 
 ## Persistence, synchronization and Docker
 
@@ -201,13 +282,28 @@ well as CSRF, including reads, preventing a cookie/account switch from filling
 the wrong account cache. A clean open board follows remote revisions; pending
 mutations always retry their receipt before interpreting a changed revision.
 
-On a rejected stale write, a local transaction keeps the remote original and
-preserves the latest local snapshot under a fresh, clearly named conflict-copy
-identity. Cached file chunks are copied under new identities in that same
-transaction. Camera-only changes rebase without a content conflict copy. Remote
-deletion stays effective under the old identity. A stale offline deletion is
-cancelled, preserving the newer remote board and a copy of the prior local
-version; review the board before explicitly deleting again.
+On a rejected stale write, independent node fields, board settings, names,
+tags, references and compatible structural changes can rebase. Independent
+edits to existing checklist items and compatible attachment additions can
+also merge.
+For competing node properties (including rich text), checklist item values,
+board names, settings, tags, links and references, the later client edit
+timestamp wins. For a node deletion-versus-edit, the deletion stamp is compared
+with the latest edit stamp on that node. Equal or missing stamps use a stable
+writer-ID and value tie-break for values; an unresolved deletion-versus-edit
+tie favors deletion. Client clocks are not trusted evidence of actual
+chronology.
+
+Conflicting values and local snapshots involved in a deletion conflict are
+retained in a clearly named recovery board in the same workspace; that board
+appears in the Boards list. Dismissing its notice does not delete the recovery
+board. The superseded cloud revision remains available in board history.
+Unsafe structures fall back to preserving the full local snapshot as a
+recovery copy. Cached file chunks are copied under new identities in that same
+transaction. Camera-only changes also rebase without a content conflict copy.
+A stale offline board deletion is cancelled, preserving the newer remote board
+and a copy of the prior local version; review the board before explicitly
+deleting again.
 
 Recovery notices survive reload until dismissed. Uncached source files are
 retrieved into bounded chunks when still authorized/available; missing source

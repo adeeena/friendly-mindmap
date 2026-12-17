@@ -1,6 +1,7 @@
 import { Injectable, computed, inject, signal } from '@angular/core';
 import { LiveAnnouncer } from '@angular/cdk/a11y';
 import { Draft } from 'immer';
+import { canonicalJson } from '../../../../shared/canonical-json';
 import * as cmd from '../core/commands';
 import { History } from '../core/history';
 import { ResolvedStyle, resolveStyles } from '../core/inheritance';
@@ -9,6 +10,7 @@ import {
   BoardSettings,
   Camera,
   ColorKey,
+  EditStamp,
   EdgeStyle,
   MindNode,
   NodeId,
@@ -17,6 +19,7 @@ import {
   Shape,
   StoredBoard,
   createBoard,
+  createId,
   textDoc,
 } from '../core/model';
 import { richToPlain } from '../core/rich-text';
@@ -54,6 +57,8 @@ export class EditorStore {
   private readonly announcer = inject(LiveAnnouncer);
   private history = new History<BoardDoc>();
   private readonly documentListeners = new Set<() => void>();
+  private readonly writerId = createId();
+  private lastStampTime = 0;
 
   // ---- document (persisted, undoable) ----
   readonly doc = signal<BoardDoc>(createBoard());
@@ -99,6 +104,13 @@ export class EditorStore {
   readonly styles = computed<Record<NodeId, ResolvedStyle>>(() => resolveStyles(this.doc()));
   readonly visibleIds = computed(() => visibleNodeIds(this.doc()));
   readonly visibleSet = computed(() => new Set(this.visibleIds()));
+  readonly referenceCounts = computed(() => {
+    const counts = new Map<NodeId, number>();
+    for (const reference of Object.values(this.doc().references ?? {})) {
+      counts.set(reference.from, (counts.get(reference.from) ?? 0) + 1);
+    }
+    return counts;
+  });
 
   readonly positions = computed<Map<NodeId, Point>>(() => {
     const doc = this.doc();
@@ -172,7 +184,52 @@ export class EditorStore {
   }
 
   private setDoc(next: BoardDoc): void {
-    this.doc.set(next);
+    const previous = this.doc();
+    const stamps: Record<string, EditStamp> = { ...(next.editStamps ?? {}) };
+    const timestamp = this.lastStampTime = Math.max(Date.now(), this.lastStampTime + 1);
+    const stamp = (key: string) => { stamps[key] = { timestamp, writerId: this.writerId }; };
+    const changed = (a: unknown, b: unknown) => canonicalJson(a) !== canonicalJson(b);
+    const nodeIds = new Set([...Object.keys(previous.nodes), ...Object.keys(next.nodes)]);
+    for (const id of nodeIds) {
+      const before = previous.nodes[id];
+      const after = next.nodes[id];
+      if (!before || !after) stamp(`node/${id}/${after ? '$created' : '$deleted'}`);
+      for (const field of new Set([...Object.keys(before ?? {}), ...Object.keys(after ?? {})])) {
+        const oldValue = before && Reflect.get(before, field);
+        const newValue = after && Reflect.get(after, field);
+        if (changed(oldValue, newValue)) {
+          if (field === 'items') {
+            const oldItems = new Map((before?.items ?? []).map((item) => [item.id, item]));
+            const newItems = new Map((after?.items ?? []).map((item) => [item.id, item]));
+            for (const itemId of new Set([...oldItems.keys(), ...newItems.keys()])) {
+              const oldItem = oldItems.get(itemId);
+              const newItem = newItems.get(itemId);
+              if (!oldItem || !newItem) stamp(`checklist/${id}/${itemId}/${newItem ? '$created' : '$deleted'}`);
+              for (const property of ['text', 'checked'] as const) {
+                if (oldItem?.[property] !== newItem?.[property]) stamp(`checklist/${id}/${itemId}/${property}`);
+              }
+            }
+          }
+          stamp(`node/${id}/${field}`);
+        }
+      }
+    }
+    const recordFields = [
+      ['children', previous.children, next.children],
+      ['tags', previous.tags, next.tags],
+      ['links', previous.links, next.links],
+      ['references', previous.references ?? {}, next.references ?? {}],
+    ] as const;
+    for (const [prefix, before, after] of recordFields) {
+      for (const id of new Set([...Object.keys(before), ...Object.keys(after)])) {
+        if (changed(Reflect.get(before, id), Reflect.get(after, id))) stamp(`${prefix}/${id}`);
+      }
+    }
+    if (previous.name !== next.name) stamp('board/name');
+    for (const key of Object.keys(next.settings) as (keyof BoardSettings)[]) {
+      if (previous.settings[key] !== next.settings[key]) stamp(`settings/${key}`);
+    }
+    this.doc.set({ ...next, contentEditedAt: timestamp, editStamps: stamps });
     this.docVersion.update((v) => v + 1);
     this.canUndo.set(this.history.canUndo);
     this.canRedo.set(this.history.canRedo);
@@ -235,8 +292,14 @@ export class EditorStore {
 
   /** Board metadata update that does not belong in undo history. */
   renameBoard(name: string): void {
+    if (this.readOnly()) return;
     const doc = this.doc();
-    this.doc.set({ ...doc, name });
+    if (doc.name === name) return;
+    const timestamp = this.lastStampTime = Math.max(Date.now(), this.lastStampTime + 1);
+    this.doc.set({
+      ...doc, name, contentEditedAt: timestamp,
+      editStamps: { ...(doc.editStamps ?? {}), 'board/name': { timestamp, writerId: this.writerId } },
+    });
     this.docVersion.update((v) => v + 1);
     this.documentListeners.forEach((listener) => listener());
   }
@@ -264,6 +327,25 @@ export class EditorStore {
     this.selection.set(next);
     this.selectedEdge.set(null);
     this.edgeMenu.set(null);
+  }
+
+  navigateToNode(id: NodeId): boolean {
+    const doc = this.doc();
+    if (!doc.nodes[id]) return false;
+    const collapsed: NodeId[] = [];
+    let parent = doc.nodes[id].parentId;
+    while (parent) {
+      const node = doc.nodes[parent];
+      if (!node) return false;
+      if (node.collapsed) collapsed.push(parent);
+      parent = node.parentId;
+    }
+    if (collapsed.length && this.readOnly()) return false;
+    if (collapsed.length) this.mutate((draft) => collapsed.forEach((ancestor) => cmd.setCollapsed(draft, ancestor, false)));
+    if (!this.rects().has(id)) return false;
+    this.select([id]);
+    this.revealNode(id);
+    return true;
   }
 
   toggleSelect(id: NodeId): void {
@@ -594,15 +676,6 @@ export class EditorStore {
     this.mutate((d) => t.forEach((id) => cmd.setTags(d, id, undefined, undefined)), { label: 'Tags' });
   }
 
-  setTodo(on: boolean, ids?: NodeId[]): void {
-    const t = this.styleTargets(ids);
-    this.mutate((d) => t.forEach((id) => cmd.setTodo(d, id, on)), { label: 'Todo' });
-  }
-
-  setChecked(id: NodeId, checked: boolean): void {
-    this.mutate((d) => cmd.setChecked(d, id, checked), { label: 'Check' });
-  }
-
   setNote(id: NodeId, note: RichDoc | undefined, txn: string): void {
     this.mutate((d) => cmd.setNote(d, id, note), { txn, label: 'Note' });
   }
@@ -626,6 +699,23 @@ export class EditorStore {
         delete n.todo;
       },
       { label: 'Convert to checklist' },
+    );
+  }
+
+  convertChecklistToText(id = this.primaryId()): void {
+    if (!id) return;
+    const node = this.doc().nodes[id];
+    if (!node || node.kind !== 'checklist') return;
+    const title = richToPlain(node.text);
+    const items = (node.items ?? []).map((item) => `[${item.checked ? 'x' : ' '}] ${item.text}`);
+    const text = [title, ...items].join('\n');
+    this.mutate(
+      (doc) => {
+        doc.nodes[id].kind = 'topic';
+        doc.nodes[id].text = textDoc(text);
+        delete doc.nodes[id].items;
+      },
+      { label: 'Convert checklist to text' },
     );
   }
 

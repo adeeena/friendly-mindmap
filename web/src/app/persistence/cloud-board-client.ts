@@ -1,7 +1,7 @@
-import { AttachmentMeta } from '../core/model';
+import { AttachmentMeta, SCHEMA_VERSION } from '../core/model';
 import { AuthSession, CloudRequestError } from './auth-client';
 import { PendingMutation } from './account-cache';
-import { migrateBoard } from './migrations';
+import { MIGRATIONS, migrateBoard, NewerSchemaError } from './migrations';
 import { BoardRecord } from './board-repository';
 
 export interface RemoteBoardSummary {
@@ -10,6 +10,8 @@ export interface RemoteBoardSummary {
   revision: string;
   updatedAt: number;
   deletedAt: number | null;
+  folderId?: string | null;
+  folderRevision?: string;
 }
 
 export interface RemoteBoard {
@@ -35,21 +37,23 @@ export class CloudProtocolError extends Error {}
 
 /** Private transport: credentials never enter the cache or the service worker. */
 export class CloudBoardClient {
+  private async requireOk(response: Response): Promise<void> {
+    if (response.ok) return;
+    let code: string | undefined;
+    if (response.headers.get('content-type')?.includes('application/json')) {
+      const body: unknown = await response.json();
+      if (object(body) && object(body['error']) && typeof body['error']['code'] === 'string') code = body['error']['code'];
+    }
+    throw new CloudRequestError(response.status, code);
+  }
+
   private async request(path: string, session: AuthSession, signal: AbortSignal, init: RequestInit = {}): Promise<unknown> {
     const response = await fetch('/api/boards' + (path.startsWith('?') ? '' : '/') + path, {
       ...init, credentials: 'same-origin', cache: 'no-store',
       signal: AbortSignal.any([signal, AbortSignal.timeout(init.body instanceof Blob ? 300_000 : 60_000)]),
       headers: { 'X-CSRF-Token': session.csrfToken, 'X-Session-Id': session.sessionId, ...init.headers },
     });
-    if (!response.ok) {
-      let code: string | undefined;
-      if (response.headers.get('content-type')?.includes('application/json')) {
-        const body: unknown = await response.json();
-        if (object(body) && object(body['error']) && typeof body['error']['code'] === 'string') code = body['error']['code'];
-      }
-
-      throw new CloudRequestError(response.status, code);
-    }
+    await this.requireOk(response);
     return response.json();
   }
 
@@ -62,13 +66,20 @@ export class CloudBoardClient {
           !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(item['id']) ||
           ids.has(item['id']) || typeof item['name'] !== 'string' || !revision(item['revision']) ||
           typeof item['updatedAt'] !== 'string' || !Number.isFinite(Date.parse(item['updatedAt'])) ||
-          (item['deletedAt'] !== null && (typeof item['deletedAt'] !== 'string' || !Number.isFinite(Date.parse(item['deletedAt']))))) {
+          (item['deletedAt'] !== null && (typeof item['deletedAt'] !== 'string' || !Number.isFinite(Date.parse(item['deletedAt'])))) ||
+          (item['folderId'] !== undefined && item['folderId'] !== null &&
+            (typeof item['folderId'] !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(item['folderId']))) ||
+          (item['folderRevision'] !== undefined &&
+            (typeof item['folderRevision'] !== 'string' || !/^(0|[1-9]\d{0,18})$/.test(item['folderRevision']) ||
+              BigInt(item['folderRevision']) > 9223372036854775807n))) {
         throw new CloudProtocolError('Invalid remote board metadata');
       }
       ids.add(item['id']);
       return {
         id: item['id'], name: item['name'], revision: item['revision'], updatedAt: Date.parse(item['updatedAt']),
         deletedAt: item['deletedAt'] === null ? null : Date.parse(item['deletedAt']),
+        folderId: typeof item['folderId'] === 'string' ? item['folderId'] : null,
+        folderRevision: typeof item['folderRevision'] === 'string' ? item['folderRevision'] : '0',
       };
     });
   }
@@ -100,7 +111,7 @@ export class CloudBoardClient {
       credentials: 'same-origin', cache: 'no-store', signal: AbortSignal.any([signal, AbortSignal.timeout(300_000)]),
       headers: { 'X-Session-Id': session.sessionId },
     });
-    if (!response.ok) throw new CloudRequestError(response.status);
+    await this.requireOk(response);
     if (response.headers.get('content-length') !== String(meta.size) ||
         !/^[a-f0-9]{64}$/.test(response.headers.get('x-content-sha256') ?? '') || !response.body) {
       await response.body?.cancel();
@@ -123,7 +134,8 @@ export class CloudBoardClient {
     if (operation.state !== 'sending' || operation.expectedRevision === undefined) throw new Error('Mutation is not frozen');
     if (operation.kind === 'delete' && operation.expectedRevision === null) throw new Error('Cannot delete an unpublished server board');
     const record = operation.record;
-    const board = record ? migrateBoard(record) : null;
+    if (record && record.schemaVersion > SCHEMA_VERSION) throw new NewerSchemaError(record.schemaVersion);
+    const board = record ? migrateBoard(record, MIGRATIONS, record.schemaVersion) : null;
     if (operation.kind === 'save' && (!board || board.doc.id !== operation.boardId)) throw new Error('Invalid pending board');
     const value = await this.request(operation.boardId, session, signal, {
       method: operation.kind === 'save' ? 'PUT' : 'DELETE',

@@ -1,6 +1,7 @@
 import { TestBed } from '@angular/core/testing';
 import { childrenOf } from '../core/commands';
-import { ROOT_KEY } from '../core/model';
+import { ROOT_KEY, textDoc } from '../core/model';
+import { richToPlain } from '../core/rich-text';
 import { validateBoardDoc } from '../core/validate';
 import { EditorStore } from './editor-store';
 
@@ -28,6 +29,33 @@ describe('EditorStore', () => {
     expect(store.doc().nodes[child]).toBeDefined();
   });
 
+  it('stamps changed node fields per edit and refreshes the stamp on undo', () => {
+    const root = store.createRootAt({ x: 0, y: 0 }, { edit: false });
+    const initial = store.doc().editStamps![`node/${root}/$created`]!;
+    store.select([root]);
+    store.setColor('violet');
+    const colorStamp = store.doc().editStamps![`node/${root}/color`]!;
+    expect(colorStamp.writerId).toBeTruthy();
+    expect(colorStamp.timestamp).toBeGreaterThan(initial.timestamp);
+    store.undo();
+    const undoStamp = store.doc().editStamps![`node/${root}/color`]!;
+    expect(undoStamp.timestamp).toBeGreaterThan(colorStamp.timestamp);
+    expect(undoStamp.writerId).toBe(colorStamp.writerId);
+  });
+
+  it('stamps checklist item fields by node and item identity', () => {
+    const id = store.createRootAt({ x: 0, y: 0 }, { edit: false });
+    store.mutate((doc) => {
+      doc.nodes[id].kind = 'checklist';
+      doc.nodes[id].items = [{ id: 'item', text: 'Task', checked: false }];
+    });
+    store.updateItems(id, [{ id: 'item', text: 'Task', checked: true }]);
+    expect(store.doc().editStamps![`checklist/${id}/item/checked`]).toMatchObject({
+      writerId: expect.any(String),
+      timestamp: expect.any(Number),
+    });
+  });
+
   it('clamps a restored camera to canvas zoom limits', () => {
     const doc = store.doc();
     store.loadBoard({ doc, camera: { x: 0, y: 0, zoom: 20 } });
@@ -44,6 +72,19 @@ describe('EditorStore', () => {
     expect(store.styles()[child].color).toBe('green');
     store.toggleCollapse(root);
     expect(store.visibleIds()).toEqual([root]);
+  });
+
+  it('reveals and selects a node inside collapsed ancestors', () => {
+    const root = store.createRootAt({ x: 0, y: 0 }, { edit: false });
+    const child = store.addChild(root, false)!;
+    const leaf = store.addChild(child, false)!;
+    store.toggleCollapse(child);
+    store.toggleCollapse(root);
+    expect(store.visibleIds()).not.toContain(leaf);
+    expect(store.navigateToNode(leaf)).toBe(true);
+    expect(store.visibleIds()).toContain(leaf);
+    expect(store.selectedIds()).toEqual([leaf]);
+    expect(store.navigateToNode('missing')).toBe(false);
   });
 
   it('auto align lays out new children without overlap and roots stay fixed', () => {
@@ -87,6 +128,41 @@ describe('EditorStore', () => {
     store.select([root]);
     store.duplicateSelection();
     expect(store.doc().children[ROOT_KEY]).toHaveLength(2);
+  });
+
+  it('converts a checklist to text without losing its items and supports undo', () => {
+    const id = store.createRootAt({ x: 0, y: 0 }, { edit: false });
+    store.mutate((doc) => {
+      doc.nodes[id].kind = 'checklist';
+      doc.nodes[id].text = textDoc('Shopping');
+      doc.nodes[id].items = [
+        { id: 'a', text: 'Milk', checked: true },
+        { id: 'b', text: 'Eggs', checked: false },
+        { id: 'c', text: '', checked: false },
+      ];
+    });
+    store.convertChecklistToText(id);
+    expect(store.doc().nodes[id].kind).toBe('topic');
+    expect(richToPlain(store.doc().nodes[id].text)).toBe('Shopping\n[x] Milk\n[ ] Eggs\n[ ] ');
+    expect(store.doc().nodes[id].items).toBeUndefined();
+    store.undo();
+    expect(store.doc().nodes[id].items).toHaveLength(3);
+  });
+
+  it('converts an empty checklist and preserves long item text', () => {
+    const id = store.createRootAt({ x: 0, y: 0 }, { edit: false });
+    store.mutate((doc) => {
+      doc.nodes[id].kind = 'checklist';
+      doc.nodes[id].text = textDoc('Title');
+      doc.nodes[id].items = [];
+    });
+    store.convertChecklistToText(id);
+    expect(richToPlain(store.doc().nodes[id].text)).toBe('Title');
+    store.undo();
+    const longText = 'a'.repeat(2000);
+    store.updateItems(id, [{ id: 'a', text: longText, checked: false }]);
+    store.convertChecklistToText(id);
+    expect(richToPlain(store.doc().nodes[id].text)).toBe(`Title\n[ ] ${longText}`);
   });
 
   describe('edge styling', () => {

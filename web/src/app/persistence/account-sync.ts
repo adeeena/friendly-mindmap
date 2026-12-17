@@ -1,8 +1,10 @@
 import { AccountBoardCache, CloudRecoveryNotice, OfflineAttachmentUnavailableError, PendingChangesError, PendingMutation } from './account-cache';
-import { AttachmentMeta } from '../core/model';
+import { AttachmentMeta, SCHEMA_VERSION } from '../core/model';
 import { AuthSession, CloudRequestError } from './auth-client';
 import { CloudBoardClient, CloudProtocolError } from './cloud-board-client';
 import { migrateBoard } from './migrations';
+import { CloudFolderClient } from './cloud-folder-client';
+import { WorkspaceFolderStore } from './workspace-folders';
 
 export type SyncState = 'pending' | 'syncing' | 'idle' | 'retrying' | 'auth-required' | 'conflict' | 'policy-error' | 'attachment-unavailable' | 'error';
 export type SyncClient = Pick<CloudBoardClient, 'stage' | 'commit' | 'upload' | 'list' | 'load' | 'download'>;
@@ -12,8 +14,11 @@ interface SyncOptions {
   state(state: SyncState): void;
   verified(session: AuthSession): void;
   client?: SyncClient;
+  folderClient?: Pick<CloudFolderClient, 'list' | 'mutate'>;
+  folders?: WorkspaceFolderStore;
   copyName?(name: string): string;
   recovered?(notice: CloudRecoveryNotice): void;
+  folderDeleteBlocked?(): void;
   changed?(change: { id: string; revision: number; deleted: boolean }): Promise<void>;
   transfer?(event: TransferEvent): void;
   locks?: Pick<LockManager, 'request'> | null;
@@ -38,10 +43,12 @@ export class AccountSync {
   private readonly owner = crypto.randomUUID();
   private readonly controller = new AbortController();
   private readonly client: SyncClient;
+  private readonly folderClient: Pick<CloudFolderClient, 'list' | 'mutate'>;
   private readonly locks: Pick<LockManager, 'request'> | null;
   private readonly events: EventTarget | null;
   private readonly channel: BroadcastChannel | null;
   private unsubscribe: (() => void) | null = null;
+  private unsubscribeFolders: (() => void) | null = null;
   private running: Promise<void> | null = null;
   private timer: ReturnType<typeof setTimeout> | null = null;
   private stopped = false;
@@ -60,6 +67,7 @@ export class AccountSync {
 
   constructor(private readonly cache: AccountBoardCache, private readonly options: SyncOptions) {
     this.client = options.client ?? new CloudBoardClient();
+    this.folderClient = options.folderClient ?? new CloudFolderClient();
     this.locks = options.locks === undefined ? globalThis.navigator?.locks ?? null : options.locks;
     this.events = options.events === undefined ? (typeof window === 'undefined' ? null : window) : options.events;
     this.channel = options.channel === undefined && typeof BroadcastChannel !== 'undefined'
@@ -75,6 +83,7 @@ export class AccountSync {
     if (this.started || this.stopped) return;
     this.started = true;
     this.unsubscribe = this.cache.onPendingChange(this.changed);
+    this.unsubscribeFolders = this.options.folders?.onPendingChange(this.changed) ?? null;
     this.events?.addEventListener('online', this.reconnect);
     this.events?.addEventListener('focus', this.reconnect);
     this.channel?.addEventListener('message', this.message);
@@ -154,6 +163,7 @@ export class AccountSync {
       this.controller.signal.throwIfAborted();
     };
     let failedMutation: number | null = null;
+    let lastSessionId: string | null = null;
     try {
       this.setState('syncing');
       let refreshed = false;
@@ -171,10 +181,49 @@ export class AccountSync {
           this.setState('auth-required');
           return;
         }
+        lastSessionId = session.sessionId;
         this.options.verified(session);
         const pending = (await this.cache.pending(1))[0];
         await check();
+        const pendingFolder = (await this.options.folders?.pending())?.[0];
+        await check();
         if (!pending) {
+          if (pendingFolder && this.options.folders) {
+            const operation = await this.options.folders.begin(pendingFolder.id);
+            await check();
+            let revision: string;
+            try {
+              revision = await this.folderClient.mutate(operation, session, this.controller.signal);
+            } catch (error) {
+              if (error instanceof CloudRequestError && error.status === 409 &&
+                  error.code === 'FOLDER_NOT_EMPTY' && operation.kind === 'delete' &&
+                  await this.options.folders.cancelBlockedDelete(operation.id)) {
+                await check();
+                this.options.folderDeleteBlocked?.();
+                await this.refresh(session, check);
+                refreshed = true;
+                continue;
+              }
+              if (!(error instanceof CloudRequestError && error.status === 409 &&
+                    error.code === 'REVISION_CONFLICT')) throw error;
+              const [folders, boards] = await Promise.all([
+                this.folderClient.list(session, this.controller.signal),
+                this.client.list(session, this.controller.signal),
+              ]);
+              await check();
+              const rebased = await this.options.folders.rebaseConflict(operation.id, folders, boards
+                .filter((board) => board.deletedAt === null)
+                .map((board) => ({
+                  boardId: board.id, folderId: board.folderId ?? null, serverRevision: board.folderRevision ?? '0',
+                })));
+              await check();
+              if (rebased) continue;
+              throw error;
+            }
+            await check();
+            await this.options.folders.acknowledge(operation.id, revision);
+            continue;
+          }
           if (!refreshed) {
             await this.refresh(session, check);
             refreshed = true;
@@ -242,6 +291,13 @@ export class AccountSync {
         let revision: string;
         try { revision = await this.client.commit(operation, session, this.controller.signal); }
         catch (error) {
+          if (error instanceof CloudRequestError && error.status === 422 && error.code === 'MIGRATION_REQUIRED' &&
+              operation.kind === 'save' && operation.record && operation.record.schemaVersion < SCHEMA_VERSION) {
+            await check();
+            await this.cache.upgradeRejectedMutation(operation.id);
+            failedMutation = null;
+            continue;
+          }
           if (error instanceof CloudRequestError && ['REVISION_CONFLICT', 'BOARD_DELETED', 'NOT_FOUND'].includes(error.code ?? '') &&
               [404, 409, 410].includes(error.status)) {
             await check();
@@ -257,6 +313,16 @@ export class AccountSync {
       }
 
     } catch (error) {
+      if (error instanceof CloudRequestError && error.status === 401 && error.code === 'SESSION_CHANGED' && lastSessionId) {
+        const current = await this.options.current(AbortSignal.any([this.controller.signal, AbortSignal.timeout(60_000)]));
+        await check();
+        if (!current || current.account.id.toLowerCase() !== this.cache.accountId.toLowerCase()) {
+          this.setState('auth-required');
+        } else {
+          this.setState(current.sessionId !== lastSessionId ? 'retrying' : 'error');
+        }
+        return;
+      }
       if (error instanceof TransferCancelled && failedMutation !== null) {
         // The user removed the reference first, so a newer queued snapshot normally supersedes this frozen one.
         await this.cache.requeueRejectedMutation(failedMutation);
@@ -297,6 +363,15 @@ export class AccountSync {
 
   private async refresh(session: AuthSession, check: () => Promise<void>): Promise<void> {
     const remote = await this.client.list(session, this.controller.signal);
+    if (this.options.folders) {
+      const remoteFolders = await this.folderClient.list(session, this.controller.signal);
+      await check();
+      await this.options.folders.cacheRemote(remoteFolders, remote
+        .filter((board) => board.deletedAt === null)
+        .map((board) => ({
+          boardId: board.id, folderId: board.folderId ?? null, serverRevision: board.folderRevision ?? '0',
+        })));
+    }
     for (const summary of remote) {
       await check();
       const current = await this.cache.syncBoard(summary.id);
@@ -379,6 +454,8 @@ export class AccountSync {
     this.controller.abort();
     if (this.timer !== null) clearTimeout(this.timer);
     this.unsubscribe?.();
+    this.unsubscribeFolders?.();
+    this.unsubscribeFolders = null;
     this.events?.removeEventListener('online', this.reconnect);
     this.events?.removeEventListener('focus', this.reconnect);
     this.channel?.close();

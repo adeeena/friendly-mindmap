@@ -13,7 +13,6 @@ import {
   setShape,
   setTags,
   setText,
-  setTodo,
   upsertTag,
 } from './commands';
 import { History } from './history';
@@ -31,21 +30,18 @@ describe('content and style commands', () => {
       setColor(d, id, 'green');
       setEmoji(d, id, '🛒');
       setNote(d, id, textDoc('note'));
-      setTodo(d, id, true);
       setCollapsed(d, id, true);
       setItems(d, id, [{ id: 'i', text: 'milk', checked: true }]);
     });
     const n = doc.nodes[id];
     expect(richToPlain(n.text)).toBe('Hello');
-    expect(n).toMatchObject({ shape: 'none', color: 'green', emoji: '🛒', todo: true, collapsed: true });
+    expect(n).toMatchObject({ shape: 'none', color: 'green', emoji: '🛒', collapsed: true });
     expect(n.items?.[0].text).toBe('milk');
     const cleared = produce(doc, (d) => {
       setColor(d, id, undefined);
-      setTodo(d, id, false);
       setCollapsed(d, id, false);
     });
     expect(cleared.nodes[id].color).toBeUndefined();
-    expect(cleared.nodes[id].todo).toBeUndefined();
     expect(cleared.nodes[id].collapsed).toBeUndefined();
   });
 });

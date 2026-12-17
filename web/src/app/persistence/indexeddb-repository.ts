@@ -1,8 +1,8 @@
 import { DBSchema, IDBPDatabase, openDB } from 'idb';
 import { AttachmentMeta, BoardSummary } from '../core/model';
 import {
-  AttachmentWriteContext, BoardRecord, BoardRepository, BoardSaveResult, RevisionConflictError,
-  WorkspaceIdentity, assertAttachmentWrite,
+  AttachmentWriteContext, BoardAttachmentCopy, BoardBatchWrite, BoardRecord, BoardRepository, BoardSaveResult, RevisionConflictError,
+  WorkspaceIdentity, assertAttachmentWrite, boardSummary, schemaWriteError,
 } from './board-repository';
 import { AttachmentRole } from '../../../../shared/attachment-policy';
 
@@ -45,7 +45,7 @@ export class IndexedDbBoardRepository implements BoardRepository {
   async list(): Promise<BoardSummary[]> {
     const all = await (await this.db()).getAll('boards');
     return all
-      .map((b) => ({ id: b.id, name: b.name, updatedAt: b.updatedAt }))
+      .map(boardSummary)
       .sort((a, b) => b.updatedAt - a.updatedAt);
   }
 
@@ -57,6 +57,12 @@ export class IndexedDbBoardRepository implements BoardRepository {
     const db = await this.db();
     const tx = db.transaction('boards', 'readwrite');
     const current = await tx.store.get(record.id);
+    const schemaError = schemaWriteError(record, current);
+    if (schemaError) {
+      tx.abort();
+      await tx.done.catch(() => undefined);
+      throw schemaError;
+    }
     if (current ? expectedRevision !== current.revision : expectedRevision !== null) {
       tx.abort();
       await tx.done.catch(() => undefined);
@@ -66,6 +72,50 @@ export class IndexedDbBoardRepository implements BoardRepository {
     await tx.store.put({ ...record, revision });
     await tx.done;
     return { revision, localDurability: 'persistent', cloud: { status: 'not-applicable' } };
+  }
+
+  async saveBatch(
+    writes: readonly BoardBatchWrite[],
+    copies: readonly BoardAttachmentCopy[],
+  ): Promise<BoardSaveResult[]> {
+    const tx = (await this.db()).transaction(['boards', 'attachments'], 'readwrite');
+    try {
+      const ids = new Set<string>();
+      const prepared: { record: Omit<BoardRecord, 'revision'>; revision: number }[] = [];
+      for (const { record, expectedRevision } of writes) {
+        if (ids.has(record.id)) throw new Error('A board may only be saved once in a batch');
+        ids.add(record.id);
+        const current = await tx.objectStore('boards').get(record.id);
+        const schemaError = schemaWriteError(record, current);
+        if (schemaError) throw schemaError;
+        if (current ? expectedRevision !== current.revision : expectedRevision !== null) {
+          throw new RevisionConflictError(current?.revision ?? 0);
+        }
+        const revision = (current?.revision ?? 0) + 1;
+        if (!Number.isSafeInteger(revision)) throw new Error('Local revision capacity exceeded');
+        prepared.push({ record, revision });
+      }
+      for (const copy of copies) {
+        if (!ids.has(copy.boardId)) throw new Error('Copied files must belong to a board in the batch');
+        const attachments = tx.objectStore('attachments');
+        const source = await attachments.get([copy.sourceBoardId, copy.sourceId]);
+        if (!source) throw new Error('An attachment is unavailable; the transfer was not saved');
+        assertAttachmentWrite(this.attachmentRole, copy.meta, { size: source.data.byteLength }, copy.context);
+        if (await attachments.get([copy.boardId, copy.meta.id])) throw new Error('Attachment identity already exists');
+        await attachments.add({ ...source, boardId: copy.boardId, id: copy.meta.id, meta: copy.meta });
+      }
+      for (const { record, revision } of prepared) {
+        await tx.objectStore('boards').put({ ...record, revision });
+      }
+      await tx.done;
+      return prepared.map(({ revision }) => ({
+        revision, localDurability: 'persistent', cloud: { status: 'not-applicable' },
+      }));
+    } catch (error) {
+      tx.abort();
+      await tx.done.catch(() => undefined);
+      throw error;
+    }
   }
 
   async delete(id: string): Promise<void> {

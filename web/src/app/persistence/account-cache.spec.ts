@@ -17,6 +17,27 @@ function record(id: string, name = 'Cloud'): Omit<BoardRecord, 'revision'> {
 }
 
 describe('account-isolated offline cache', () => {
+  it('retains versioned metadata in the board and outbox and rejects older writers', async () => {
+    const cache = new AccountBoardCache(randomUUID(), 'admin');
+    const id = randomUUID();
+    const base = record(id);
+    const doc = createBoard(base.name, id);
+    doc.nodes['source'] = createNode({ id: 'source' });
+    doc.children[ROOT_KEY] = ['source'];
+    doc.references = { ref: { id: 'ref', from: 'source', boardId: randomUUID(), nodeId: 'target' } };
+    doc.editStamps = { 'node/source/text': { timestamp: 100, writerId: 'device' } };
+    doc.contentEditedAt = 100;
+    try {
+      await cache.save({ ...base, doc }, null);
+      expect((await cache.load(id))?.doc).toEqual(doc);
+      expect((await cache.pending())[0].record?.doc).toEqual(doc);
+      expect(await cache.list()).toContainEqual({ id: base.id, name: base.name, updatedAt: base.updatedAt, contentEditedAt: doc.contentEditedAt });
+      await expect(cache.save({ ...base, doc, schemaVersion: SCHEMA_VERSION - 1 }, 1)).rejects.toBeInstanceOf(NewerSchemaError);
+      expect((await cache.pending())).toHaveLength(1);
+      expect((await cache.load(id))?.doc).toEqual(doc);
+    } finally { await cache.close(); }
+  });
+
   it('coordinates durable leases with expiry, matching release and corruption protection', async () => {
     const cache = new AccountBoardCache(randomUUID(), 'admin');
     try {
@@ -79,6 +100,36 @@ describe('account-isolated offline cache', () => {
       expect(await cache.pending()).toEqual([]);
       expect(await cache.listAttachmentIds(destination)).toEqual([]);
       await expect(cache.attachmentPart(destination, copy.id, 0, 1)).rejects.toThrow('not available');
+    } finally { await cache.close(); }
+  });
+
+  it('queues a copied subtree destination before removing its source', async () => {
+    const cache = new AccountBoardCache(randomUUID(), 'admin');
+    const sourceId = randomUUID();
+    const destinationId = randomUUID();
+    const meta = { id: randomUUID(), name: 'move.txt', mime: 'text/plain', size: 4 };
+    const source = record(sourceId);
+    const sourceDoc = createBoard(source.name, sourceId);
+    sourceDoc.nodes.node = createNode({ id: 'node', attachments: [meta] });
+    sourceDoc.children[ROOT_KEY] = ['node'];
+    const destination = record(destinationId, 'Moved');
+    const destinationDoc = createBoard(destination.name, destinationId);
+    destinationDoc.nodes.node = createNode({ id: 'node', attachments: [meta] });
+    destinationDoc.children[ROOT_KEY] = ['node'];
+    try {
+      await cache.save({ ...source, doc: sourceDoc }, null);
+      await cache.putAttachment(sourceId, meta, new Blob(['data']), { nodeId: 'node', attachments: [meta] });
+      await cache.saveBatch([
+        { record: { ...destination, doc: destinationDoc }, expectedRevision: null },
+        { record: { ...source, doc: createBoard(source.name, sourceId) }, expectedRevision: 1 },
+      ], [{
+        sourceBoardId: sourceId, sourceId: meta.id, boardId: destinationId, meta,
+        context: { nodeId: 'node', attachments: [meta] },
+      }]);
+
+      expect((await cache.pending(10)).map((operation) => operation.boardId)).toEqual([destinationId, sourceId]);
+      expect(await (await cache.getAttachment(destinationId, meta.id))?.text()).toBe('data');
+      expect((await cache.load(sourceId))?.doc).toMatchObject({ nodes: {} });
     } finally { await cache.close(); }
   });
 

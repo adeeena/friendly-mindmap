@@ -1,6 +1,7 @@
 import {
   AttachmentMeta,
   BoardDoc,
+  BoardReference,
   BoardSettings,
   COLOR_KEYS,
   Camera,
@@ -11,16 +12,18 @@ import {
   EDGE_PATTERNS,
   EdgePattern,
   EdgeStyle,
+  EditStamp,
   LayoutDirection,
   MindNode,
   ROOT_KEY,
+  SCHEMA_VERSION,
   SHAPES,
   Shape,
   TagDef,
 } from './model';
 import { sanitizeRichDoc } from './rich-text';
 
-export const MAX_NODES = 20_000;
+export const MAX_NODES = 40_000;
 
 export class BoardValidationError extends Error {
   /** i18n message key for user-facing errors; absent for technical validation failures. */
@@ -54,12 +57,13 @@ function edgeStyle(v: unknown): EdgeStyle | undefined {
  * Validates untrusted board data (files, storage) and returns a clean,
  * structurally consistent document. Throws BoardValidationError when unusable.
  */
-export function validateBoardDoc(input: unknown): BoardDoc {
+export function validateBoardDoc(input: unknown, schemaVersion = SCHEMA_VERSION): BoardDoc {
   if (!isObj(input)) throw new BoardValidationError('Board is not an object');
   const rawNodes = input['nodes'];
   if (!isObj(rawNodes)) throw new BoardValidationError('Board has no nodes');
   const entries = Object.entries(rawNodes);
-  if (entries.length > MAX_NODES) throw new BoardValidationError(`Board exceeds ${MAX_NODES} nodes`);
+  const maxNodes = schemaVersion < 4 ? 20_000 : MAX_NODES;
+  if (entries.length > maxNodes) throw new BoardValidationError(`Board exceeds ${maxNodes} nodes`);
 
   const tags: Record<string, TagDef> = {};
   if (isObj(input['tags'])) {
@@ -117,7 +121,11 @@ export function validateBoardDoc(input: unknown): BoardDoc {
     if (node.kind === 'checklist') {
       const items: ChecklistItem[] = (Array.isArray(raw['items']) ? raw['items'] : [])
         .filter(isObj)
-        .map((i) => ({ id: str(i['id'], 100) ?? '', text: str(i['text'], 2000) ?? '', checked: i['checked'] === true }))
+        .map((i) => ({
+          id: str(i['id'], 100) ?? '',
+          text: schemaVersion < 4 ? str(i['text'], 2000) ?? '' : (typeof i['text'] === 'string' ? i['text'] : ''),
+          checked: i['checked'] === true,
+        }))
         .filter((i) => i.id);
       node.items = items;
     }
@@ -126,29 +134,37 @@ export function validateBoardDoc(input: unknown): BoardDoc {
 
   // Rebuild children from parentId + stored order, dropping cycles and dangling refs.
   for (const n of Object.values(nodes)) if (n.parentId && !nodes[n.parentId]) n.parentId = null;
+  const resolved = new Set<string>();
   for (const n of Object.values(nodes)) {
-    const seen = new Set<string>([n.id]);
-    let cur = n.parentId;
-    while (cur) {
-      if (seen.has(cur)) {
-        n.parentId = null;
+    const path = new Set<string>();
+    let cur: string | null = n.id;
+    while (cur && !resolved.has(cur)) {
+      const current: MindNode | undefined = nodes[cur];
+      if (!current) break;
+      if (path.has(cur)) {
+        current.parentId = null;
         break;
       }
-      seen.add(cur);
-      cur = nodes[cur]?.parentId ?? null;
+      path.add(cur);
+      cur = current.parentId;
     }
+    for (const id of path) resolved.add(id);
   }
   const storedChildren = isObj(input['children']) ? input['children'] : {};
   const children: Record<string, string[]> = { [ROOT_KEY]: [] };
   const byParent = new Map<string, string[]>();
   for (const n of Object.values(nodes)) {
     const key = n.parentId ?? ROOT_KEY;
-    byParent.set(key, [...(byParent.get(key) ?? []), n.id]);
+    const siblings = byParent.get(key);
+    if (siblings) siblings.push(n.id);
+    else byParent.set(key, [n.id]);
   }
   for (const [key, ids] of byParent) {
     const order = Array.isArray(storedChildren[key]) ? (storedChildren[key] as unknown[]) : [];
-    const ranked = order.filter((x): x is string => typeof x === 'string' && ids.includes(x));
-    const rest = ids.filter((id) => !ranked.includes(id));
+    const idSet = new Set(ids);
+    const ranked = order.filter((x): x is string => typeof x === 'string' && idSet.has(x));
+    const rankedSet = new Set(ranked);
+    const rest = ids.filter((id) => !rankedSet.has(id));
     children[key] = [...new Set([...ranked, ...rest])];
   }
 
@@ -177,7 +193,7 @@ export function validateBoardDoc(input: unknown): BoardDoc {
     minimap: typeof rs['minimap'] === 'boolean' ? rs['minimap'] : DEFAULT_SETTINGS.minimap,
   };
 
-  return {
+  const result: BoardDoc = {
     id: str(input['id'], 100) || 'board',
     name: str(input['name'], 200) || 'Untitled board',
     nodes,
@@ -186,6 +202,40 @@ export function validateBoardDoc(input: unknown): BoardDoc {
     tags,
     settings,
   };
+  if (schemaVersion >= 3 && input['contentEditedAt'] !== undefined) {
+    if (!Number.isSafeInteger(input['contentEditedAt']) || (input['contentEditedAt'] as number) < 0) {
+      throw new BoardValidationError('Invalid content edit time');
+    }
+    result.contentEditedAt = input['contentEditedAt'] as number;
+  }
+  if (schemaVersion >= 3 && input['references'] !== undefined) {
+    if (!isObj(input['references'])) throw new BoardValidationError('Invalid board references');
+    const references: Record<string, BoardReference> = Object.create(null);
+    for (const [id, value] of Object.entries(input['references'])) {
+      if (!id || id.length > 100 || !isObj(value) || value['id'] !== id ||
+          typeof value['from'] !== 'string' || !Object.prototype.hasOwnProperty.call(nodes, value['from']) ||
+          typeof value['boardId'] !== 'string' || !value['boardId'] || value['boardId'].length > 100 ||
+          typeof value['nodeId'] !== 'string' || !value['nodeId'] || value['nodeId'].length > 100) {
+        throw new BoardValidationError('Invalid board reference');
+      }
+      references[id] = { id, from: value['from'], boardId: value['boardId'], nodeId: value['nodeId'] };
+    }
+    result.references = references;
+  }
+  if (schemaVersion >= 3 && input['editStamps'] !== undefined) {
+    if (!isObj(input['editStamps'])) throw new BoardValidationError('Invalid edit stamps');
+    const stamps: Record<string, EditStamp> = Object.create(null);
+    for (const [key, value] of Object.entries(input['editStamps'])) {
+      if (!key || key.length > 400 || !isObj(value) ||
+          !Number.isSafeInteger(value['timestamp']) || (value['timestamp'] as number) < 0 ||
+          typeof value['writerId'] !== 'string' || !value['writerId'] || value['writerId'].length > 100) {
+        throw new BoardValidationError('Invalid edit stamp');
+      }
+      stamps[key] = { timestamp: value['timestamp'] as number, writerId: value['writerId'] };
+    }
+    result.editStamps = stamps;
+  }
+  return result;
 }
 
 export function validateCamera(input: unknown): Camera {

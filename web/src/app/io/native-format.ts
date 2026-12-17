@@ -4,7 +4,7 @@ import { BoardValidationError } from '../core/validate';
 import { NewerSchemaError, migrateBoard } from '../persistence/migrations';
 
 export const NATIVE_FORMAT = 'better-mindmap';
-export const MAX_IMPORT_BYTES = 50 * 1024 * 1024;
+export const MAX_IMPORT_BYTES = 128 * 1024 * 1024;
 
 export interface NativeFile {
   format: typeof NATIVE_FORMAT;
@@ -89,7 +89,7 @@ function parseNativeObject(raw: unknown): StoredBoard {
 }
 
 export async function importBoardFile(file: Blob & { name?: string }): Promise<ImportedBoard> {
-  if (file.size > MAX_IMPORT_BYTES) throw new BoardValidationError('File is larger than 50 MB.', 'error.fileTooLarge');
+  if (file.size > MAX_IMPORT_BYTES) throw new BoardValidationError('File is larger than 128 MiB.', 'error.fileTooLarge');
   const bytes = new Uint8Array(await file.arrayBuffer());
   const isZip = bytes[0] === 0x50 && bytes[1] === 0x4b;
   if (!isZip) {
@@ -107,7 +107,7 @@ export async function importBoardFile(file: Blob & { name?: string }): Promise<I
     entries = unzipSync(bytes, {
       filter: (f) => {
         total += f.originalSize;
-        if (total > MAX_IMPORT_BYTES) throw new BoardValidationError('Archive expands beyond 50 MB.', 'error.archiveTooLarge');
+        if (total > MAX_IMPORT_BYTES) throw new BoardValidationError('Archive expands beyond 128 MiB.', 'error.archiveTooLarge');
         return f.name === 'board.json' || f.name.startsWith('attachments/');
       },
     });

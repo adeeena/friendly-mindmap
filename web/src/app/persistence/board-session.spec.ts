@@ -2,7 +2,7 @@ import { TestBed } from '@angular/core/testing';
 import { removeAttachment } from '../core/commands';
 import { createBoard, createNode, ROOT_KEY, SCHEMA_VERSION } from '../core/model';
 import { EditorStore } from '../editor/editor-store';
-import { BOARD_REPOSITORY, MemoryBoardRepository } from './board-repository';
+import { AttachmentPolicyError, BOARD_REPOSITORY, MemoryBoardRepository } from './board-repository';
 import { BoardSession } from './board-session';
 
 describe('guest attachment session', () => {
@@ -34,6 +34,123 @@ describe('guest attachment session', () => {
     expect(store.doc().name).toContain('Local after deletion');
     expect(await repo.load(doc.id)).toBeNull();
     expect(store.readOnly()).toBe(false);
+  });
+
+  it('moves a subtree with files and repairs internal, crossing, and inbound relationships', async () => {
+    const source = store.doc();
+    const sourceId = source.id;
+    const file = { id: 'moving-file', name: 'keep.txt', mime: 'text/plain', size: 4 };
+    source.nodes.parent = createNode({ id: 'parent', parentId: 'node' });
+    source.nodes.moving = createNode({ id: 'moving', parentId: 'parent', attachments: [file] });
+    source.nodes.grandchild = createNode({ id: 'grandchild', parentId: 'moving' });
+    source.nodes.staying = createNode({ id: 'staying', parentId: 'parent' });
+    source.children[ROOT_KEY] = ['node'];
+    source.children.node = ['parent'];
+    source.children.parent = ['moving', 'staying'];
+    source.children.moving = ['grandchild'];
+    source.children.grandchild = [];
+    source.children.staying = [];
+    source.links.internal = { id: 'internal', from: 'moving', to: 'grandchild' };
+    source.links.crossing = { id: 'crossing', from: 'moving', to: 'staying' };
+    source.references = {
+      outbound: { id: 'outbound', from: 'moving', boardId: 'other', nodeId: 'other-node' },
+      inbound: { id: 'inbound', from: 'staying', boardId: sourceId, nodeId: 'moving' },
+      internal: { id: 'internal', from: 'moving', boardId: sourceId, nodeId: 'grandchild' },
+    };
+    await repo.save({
+      id: sourceId, name: source.name, schemaVersion: SCHEMA_VERSION, updatedAt: 10,
+      doc: source, camera: store.camera(),
+    }, null);
+    await repo.putAttachment(sourceId, file, new Blob(['data']), { nodeId: 'moving', attachments: [file] });
+    const other = createBoard('Other', 'other');
+    other.nodes['other-node'] = createNode({ id: 'other-node' });
+    other.children[ROOT_KEY] = ['other-node'];
+    other.references = {
+      incoming: { id: 'incoming', from: 'other-node', boardId: sourceId, nodeId: 'moving' },
+    };
+    await repo.save({
+      id: other.id, name: other.name, schemaVersion: SCHEMA_VERSION, updatedAt: 1,
+      doc: other, camera: store.camera(),
+    }, null);
+    await session.init();
+
+    const destinationId = await session.moveSubtreeToNewBoard('moving', 'Extracted');
+    const destination = (await repo.load(destinationId))!;
+    const moved = destination.doc as typeof source;
+    const remaining = (await repo.load(sourceId))!.doc as typeof source;
+    const updatedOther = (await repo.load('other'))!.doc as typeof other;
+
+    expect(moved.children[ROOT_KEY]).toEqual(['moving']);
+    expect(moved.nodes.moving?.parentId).toBeNull();
+    expect(moved.children.moving).toEqual(['grandchild']);
+    expect(moved.links.internal).toMatchObject({ from: 'moving', to: 'grandchild' });
+    expect(moved.nodes.moving?.attachments).toEqual([file]);
+    expect((await repo.getAttachment(destinationId, file.id))?.size).toBe(4);
+    expect(remaining.nodes.moving).toBeUndefined();
+    expect(remaining.nodes.staying).toBeDefined();
+    expect(remaining.references?.inbound?.boardId).toBe(destinationId);
+    expect(Object.values(moved.references ?? {})).toEqual(expect.arrayContaining([
+      expect.objectContaining({ from: 'moving', boardId: sourceId, nodeId: 'staying' }),
+      expect.objectContaining({ from: 'moving', boardId: 'other', nodeId: 'other-node' }),
+    ]));
+    expect(Object.values(remaining.references ?? {})).toEqual(expect.arrayContaining([
+      expect.objectContaining({ from: 'staying', boardId: destinationId, nodeId: 'moving' }),
+    ]));
+    expect(updatedOther.references?.incoming?.boardId).toBe(destinationId);
+  });
+
+  it('leaves the source subtree and attachment untouched when batch persistence fails', async () => {
+    const source = store.doc();
+    source.nodes.parent = createNode({ id: 'parent', parentId: 'node' });
+    source.nodes.moving = createNode({
+      id: 'moving', parentId: 'parent',
+      attachments: [{ id: 'file', name: 'keep.txt', mime: 'text/plain', size: 4 }],
+    });
+    source.children[ROOT_KEY] = ['node'];
+    source.children.node = ['parent'];
+    source.children.parent = ['moving'];
+    source.children.moving = [];
+    const saved = await repo.save({
+      id: source.id, name: source.name, schemaVersion: SCHEMA_VERSION, updatedAt: Date.now(),
+      doc: source, camera: store.camera(),
+    }, null);
+    await repo.putAttachment(source.id, source.nodes.moving!.attachments![0]!, new Blob(['data']), {
+      nodeId: 'moving', attachments: source.nodes.moving!.attachments!,
+    });
+    await session.init();
+    jest.spyOn(repo, 'saveBatch').mockRejectedValue(new Error('Storage unavailable'));
+
+    await expect(session.moveSubtreeToNewBoard('moving', 'Extracted')).rejects.toThrow('Storage unavailable');
+    expect((await repo.load(source.id))?.revision).toBe(saved.revision);
+    expect(((await repo.load(source.id))?.doc as typeof source).nodes.moving).toBeDefined();
+    expect((await repo.getAttachment(source.id, 'file'))?.size).toBe(4);
+    expect(await repo.list()).toHaveLength(1);
+  });
+
+  it('rejects a subtree that exceeds the destination attachment policy without changing the source', async () => {
+    const source = store.doc();
+    source.nodes.parent = createNode({ id: 'parent', parentId: 'node' });
+    const files = [
+      { id: 'first', name: 'one.txt', mime: 'text/plain', size: 1 },
+      { id: 'second', name: 'two.txt', mime: 'text/plain', size: 1 },
+    ];
+    source.nodes.moving = createNode({ id: 'moving', parentId: 'parent', attachments: files });
+    source.children[ROOT_KEY] = ['node'];
+    source.children.node = ['parent'];
+    source.children.parent = ['moving'];
+    source.children.moving = [];
+    const saved = await repo.save({
+      id: source.id, name: source.name, schemaVersion: SCHEMA_VERSION, updatedAt: Date.now(),
+      doc: source, camera: store.camera(),
+    }, null);
+    await repo.putAttachment(source.id, files[0]!, new Blob(['x']), { nodeId: 'moving', attachments: [] });
+    await session.init();
+
+    await expect(session.moveSubtreeToNewBoard('moving', 'Extracted')).rejects.toBeInstanceOf(AttachmentPolicyError);
+    expect((await repo.load(source.id))?.revision).toBe(saved.revision);
+    expect(((await repo.load(source.id))?.doc as typeof source).nodes.moving?.attachments).toEqual(files);
+    expect(await repo.list()).toHaveLength(1);
+    expect((await repo.getAttachment(source.id, files[0]!.id))?.size).toBe(1);
   });
 
   it('preserves attachment bytes when unsaved editor work collides with an external local revision', async () => {
@@ -91,6 +208,21 @@ describe('guest attachment session', () => {
     expect((await repo.load('guest'))?.name).toBe('Interrupted write');
   });
 
+  it('does not switch boards when saving the current edits fails', async () => {
+    const doc = store.doc();
+    const other = createBoard('Other', 'other');
+    await repo.save({ id: doc.id, name: doc.name, doc, schemaVersion: SCHEMA_VERSION,
+      updatedAt: 2, camera: store.camera() }, null);
+    await repo.save({ id: other.id, name: other.name, doc: other, schemaVersion: SCHEMA_VERSION,
+      updatedAt: 1, camera: store.camera() }, null);
+    await session.init();
+    jest.spyOn(repo, 'save').mockRejectedValue(new Error('Storage unavailable'));
+    store.renameBoard('Unsaved work');
+    expect(await session.open(other.id)).toBe(false);
+    expect(store.doc().id).toBe(doc.id);
+    expect(store.doc().name).toBe('Unsaved work');
+  });
+
   it('retains the recovery journal after a memory-only save', async () => {
     const doc = store.doc();
     await repo.save({ id: doc.id, name: doc.name, doc, schemaVersion: SCHEMA_VERSION,
@@ -110,8 +242,64 @@ describe('guest attachment session', () => {
     store.readOnly.set(true);
     store.renameBoard('Do not persist');
     await session.flush();
+    expect(store.doc().name).toBe(doc.name);
     expect(save).not.toHaveBeenCalled();
     expect(localStorage.length).toBe(0);
+  });
+
+  it('records content edits but not camera-only saves as last-content-edit time', async () => {
+    const doc = store.doc();
+    await repo.save({ id: doc.id, name: doc.name, doc, schemaVersion: SCHEMA_VERSION,
+      updatedAt: 1, camera: store.camera() }, null);
+    await session.init();
+    const clock = jest.spyOn(Date, 'now').mockReturnValue(1000);
+    try {
+      store.camera.set({ x: 10, y: 20, zoom: 1 });
+      await session.saveNow();
+      expect((await repo.load(doc.id))?.doc).not.toHaveProperty('contentEditedAt');
+      store.commitText('node', { type: 'doc', content: [{ type: 'paragraph', content: [{ type: 'text', text: 'Edited' }] }] }, 'text');
+      await session.flush();
+      expect((await repo.load(doc.id))?.doc).toMatchObject({ contentEditedAt: 1000 });
+      clock.mockReturnValue(2000);
+      store.camera.set({ x: 30, y: 20, zoom: 1 });
+      await session.saveNow();
+      expect((await repo.load(doc.id))?.doc).toMatchObject({ contentEditedAt: 1000 });
+    } finally { clock.mockRestore(); }
+  });
+
+  it('upgrades and timestamps a renamed legacy board that is not open', async () => {
+    const active = store.doc();
+    const legacy = createBoard('Legacy', 'legacy');
+    await repo.save({ id: active.id, name: active.name, doc: active, schemaVersion: SCHEMA_VERSION,
+      updatedAt: 1, camera: store.camera() }, null);
+    await repo.save({ id: legacy.id, name: legacy.name, doc: legacy, schemaVersion: SCHEMA_VERSION - 1,
+      updatedAt: 1, camera: store.camera() }, null);
+    await session.init();
+    await session.open(active.id);
+    const clock = jest.spyOn(Date, 'now').mockReturnValue(3000);
+    try {
+      await session.rename(legacy.id, 'Renamed');
+      expect(await repo.load(legacy.id)).toMatchObject({
+        schemaVersion: SCHEMA_VERSION, doc: { name: 'Renamed', contentEditedAt: 3000 },
+      });
+    } finally { clock.mockRestore(); }
+  });
+
+  it('does not delete unknown attachment bytes when opening a newer-schema board', async () => {
+    const doc = store.doc();
+    await repo.save({ id: doc.id, name: doc.name, doc, schemaVersion: SCHEMA_VERSION,
+      updatedAt: Date.now(), camera: store.camera() }, null);
+    const meta = { id: 'future-file', name: 'file.txt', mime: 'text/plain', size: 3 };
+    await repo.putAttachment(doc.id, meta, new Blob(['abc']), { nodeId: 'node', attachments: [] });
+    const load = repo.load.bind(repo);
+    jest.spyOn(repo, 'load').mockImplementation(async (id) => {
+      const record = await load(id);
+      return record ? { ...record, schemaVersion: SCHEMA_VERSION + 1 } : null;
+    });
+    await session.init();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(store.readOnly()).toBe(true);
+    expect((await repo.getAttachment(doc.id, meta.id))?.size).toBe(3);
   });
   it('accepts exact 5 MiB, rejects a second file, and rejects boundary plus one', async () => {
     const exact = new File([new Uint8Array(5_242_880)], 'exact.bin');

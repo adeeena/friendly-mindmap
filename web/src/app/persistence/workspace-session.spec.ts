@@ -74,6 +74,16 @@ describe('workspace transitions', () => {
     await expect(privateRepository.list()).rejects.toBeInstanceOf(WorkspaceLockedError);
   });
 
+  it('keeps automatic retries quiet while retaining actionable sync errors', async () => {
+    workspace.account.set(authenticated().account);
+    workspace.syncState.set('retrying');
+    expect(workspace.syncError()).toBeNull();
+    workspace.syncState.set('auth-required');
+    expect(workspace.syncError()).toBe('sync.authRequired');
+    workspace.syncState.set('policy-error');
+    expect(workspace.syncError()).toBe('sync.policy');
+  });
+
   it('failed login preserves the active workspace; offline logout locks locally and durably defers server revocation', async () => {
     const id = store.doc().id;
     auth.login.mockRejectedValue(new CloudRequestError(401));
@@ -187,6 +197,29 @@ describe('workspace transitions', () => {
     expect(await workspace.logout()).toBe(true);
     expect(store.doc().name).toBe('Private guest work');
     expect(localStorage.getItem('better-mindmap-last-account')).toBeNull();
+  });
+
+  it('restores an offline account workspace that has folders but no cached boards', async () => {
+    const account = authenticated();
+    auth.login.mockResolvedValue(account);
+    await workspace.login('test', 'test-only-password');
+    await workspace.folders().create('Offline folder');
+    await workspace.folders().close();
+
+    TestBed.resetTestingModule();
+    auth.current.mockRejectedValue(new TypeError('Network unavailable'));
+    TestBed.configureTestingModule({ providers: [
+      { provide: BOARD_REPOSITORY, useValue: guest }, { provide: AuthClient, useValue: auth },
+      { provide: CLOUD_BOARD_CLIENT, useValue: { list: jest.fn().mockResolvedValue([]) } },
+    ] });
+    workspace = TestBed.inject(WorkspaceSession);
+    store = TestBed.inject(EditorStore);
+    await workspace.init(TestBed.inject(DestroyRef));
+    expect(workspace.account()?.id).toBe(account.account.id);
+    expect(workspace.verified()).toBe(false);
+    expect(await workspace.folders().list()).toMatchObject([{ name: 'Offline folder' }]);
+    expect(workspace.error()).toBe('auth.offline');
+    await workspace.logout();
   });
 });
 

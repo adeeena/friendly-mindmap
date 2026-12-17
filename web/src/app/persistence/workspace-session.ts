@@ -13,6 +13,8 @@ import { AccountPreferences } from './account-preferences';
 import { CloudBoardClient } from './cloud-board-client';
 import { CloudHistoryClient, HistoryDetail, HistoryPage } from './history-client';
 import { WorkspaceAuthState } from './workspace-auth-state';
+import { WorkspaceFolderStore } from './workspace-folders';
+import { CloudFolderClient } from './cloud-folder-client';
 
 export const CLOUD_BOARD_CLIENT = new InjectionToken<CloudBoardClient>('CLOUD_BOARD_CLIENT', {
   providedIn: 'root', factory: () => new CloudBoardClient(),
@@ -39,10 +41,10 @@ export class WorkspaceSession {
   readonly verified = signal(false);
   readonly syncState = signal<SyncState>('pending');
   readonly recoveryMessage = signal<Msg | null>(null);
+  readonly folders = signal(new WorkspaceFolderStore({ kind: 'guest' }));
   readonly syncError = computed<MessageKey | null>(() => {
     if (!this.account()) return null;
     switch (this.syncState()) {
-      case 'retrying': return 'sync.retrying';
       case 'auth-required': return 'sync.authRequired';
       case 'conflict': return 'sync.conflict';
       case 'policy-error': return 'sync.policy';
@@ -73,6 +75,14 @@ export class WorkspaceSession {
       if (this.authState.isLockEvent(event, id) && this.authState.locked(id)) this.requestLock();
     } catch { this.error.set('auth.cacheUnavailable'); this.requestLock(); }
   };
+
+  private switchFolderWorkspace(accountId?: string): void {
+    const previous = this.folders();
+    this.folders.set(new WorkspaceFolderStore(accountId
+      ? { kind: 'account', accountId }
+      : { kind: 'guest' }));
+    void previous.close().catch(() => this.error.set('auth.cacheUnavailable'));
+  }
 
   private requestLock(): void {
     this.verified.set(false);
@@ -148,6 +158,7 @@ export class WorkspaceSession {
       // Lock first so any other tab using this account returns to the guest workspace before deletion.
       this.authState.lock(accountId);
       await new Promise((resolve) => setTimeout(resolve, 300));
+      await WorkspaceFolderStore.discard({ kind: 'account', accountId });
       await AccountBoardCache.discard(accountId);
       this.authState.unregisterCached(accountId);
       return true;
@@ -265,10 +276,16 @@ export class WorkspaceSession {
     const sync = new AccountSync(cache, {
       current: (signal) => this.auth.current(signal),
       client: this.cloud,
+      folderClient: new CloudFolderClient(),
+      folders: this.folders(),
       copyName: (name) => t('board.conflictCopy', { name }),
       recovered: (notice) => {
         if (generation !== this.generation) return;
         this.recoveryMessage.set({ key: notice.deletion ? 'sync.deleteConflict' : 'sync.recovered', params: { name: notice.name ?? '' } });
+      },
+      folderDeleteBlocked: () => {
+        if (generation !== this.generation) return;
+        this.recoveryMessage.set({ key: 'sync.folderDeleteBlocked' });
       },
       changed: async (change) => {
         if (generation === this.generation) await this.boards.remoteChanged(change);
@@ -343,6 +360,7 @@ export class WorkspaceSession {
         this.generation++;
         this.privateCache?.lock();
         const cache = this.privateCache?.cache;
+        void this.folders().close().catch(() => this.error.set('auth.cacheUnavailable'));
         void this.prefs?.stop();
         void (this.sync?.stop() ?? Promise.resolve()).then(() => cache?.close()).catch(() => this.error.set('auth.cacheUnavailable'));
       });
@@ -425,6 +443,7 @@ export class WorkspaceSession {
       previous?.lock();
       if (previous) await previous.cache.close();
       this.privateCache = { cache, lock: locked.lock };
+      this.switchFolderWorkspace(cache.workspace.kind === 'account' ? cache.workspace.accountId : undefined);
       this.session = current;
       this.account.set(current.account);
       this.verified.set(true);
@@ -435,6 +454,7 @@ export class WorkspaceSession {
       locked.lock();
       await cache.close();
       if (this.boards.repository !== previousRepository) await this.boards.switchRepository(previousRepository);
+      this.switchFolderWorkspace(previousRepository.workspace.kind === 'account' ? previousRepository.workspace.accountId : undefined);
       resume();
       if (previous) this.startSync(previous.cache);
       throw error;
@@ -451,22 +471,30 @@ export class WorkspaceSession {
       this.activatingAccount = account.id;
       const cache = new AccountBoardCache(account.id, account.role);
       const locked = lockableRepository(cache);
+      const folderProbe = new WorkspaceFolderStore({ kind: 'account', accountId: account.id });
       try {
-        if (!(await cache.list()).length) { await cache.close(); return; }
+        const hasBoards = (await cache.list()).length > 0;
+        const hasFolderData = (await folderProbe.list()).length > 0 ||
+          (await folderProbe.placements()).length > 0 || (await folderProbe.pending()).length > 0;
+        await folderProbe.close();
+        if (!hasBoards && !hasFolderData) { await cache.close(); return; }
         resume = await this.boards.prepareWorkspaceTransition();
         if (generation !== this.generation || this.authState.locked(account.id)) throw new Error('Offline account was locked');
         await this.boards.switchRepository(locked.repository);
         if (generation !== this.generation || this.authState.locked(account.id)) throw new Error('Offline account was locked');
         this.privateCache = { cache, lock: locked.lock };
+        this.switchFolderWorkspace(account.id);
         this.session = null;
         this.verified.set(false);
         this.account.set(account);
         this.error.set('auth.offline');
         this.startSync(cache);
       } catch (error) {
+        await folderProbe.close();
         locked.lock();
         await cache.close();
         if (this.boards.repository !== previousRepository) await this.boards.switchRepository(previousRepository);
+        this.switchFolderWorkspace(previousRepository.workspace.kind === 'account' ? previousRepository.workspace.accountId : undefined);
         resume?.();
         throw error;
       }
@@ -493,6 +521,7 @@ export class WorkspaceSession {
       this.privateCache?.lock();
       await this.privateCache?.cache.close();
       this.privateCache = null;
+      this.switchFolderWorkspace();
       this.session = null;
       this.account.set(null);
       this.verified.set(false);
@@ -506,6 +535,7 @@ export class WorkspaceSession {
       return true;
     } catch {
       resume?.();
+      this.switchFolderWorkspace(accountId);
       this.error.set('auth.logoutFailed');
       if (this.privateCache) this.startSync(this.privateCache.cache);
       return false;

@@ -20,17 +20,19 @@ import { t } from '../i18n';
             (change)="toggle(item, $event)"
             [disabled]="store.readOnly()"
           />
-          <input
-            class="bm-check-text"
-            type="text"
-            [value]="item.text"
-            [attr.data-item]="item.id"
-            [attr.aria-label]="t('checklist.item', { n: i + 1 })"
-            [readOnly]="store.readOnly()"
-            (input)="edit(item, $event)"
-            (keydown)="onKey($event, item, i)"
-            (blur)="seal()"
-          />
+          <div class="bm-check-text-wrap" [attr.data-value]="item.text">
+            <textarea
+              class="bm-check-text"
+              rows="1"
+              [value]="item.text"
+              [attr.data-item]="item.id"
+              [attr.aria-label]="t('checklist.item', { n: i + 1 })"
+              [readOnly]="store.readOnly()"
+              (input)="edit(item, $event)"
+              (keydown)="onKey($event, item, i)"
+              (blur)="seal()"
+            ></textarea>
+          </div>
         </li>
       }
     </ul>
@@ -59,7 +61,7 @@ export class ChecklistItems {
   }
 
   protected edit(item: ChecklistItem, e: Event): void {
-    const text = (e.target as HTMLInputElement).value;
+    const text = (e.target as HTMLTextAreaElement).value;
     this.save(this.current().map((i) => (i.id === item.id ? { ...i, text } : i)), this.txn());
   }
 
@@ -88,7 +90,7 @@ export class ChecklistItems {
     if (e.key === 'Enter') {
       e.preventDefault();
       this.add(index + 1);
-    } else if (e.key === 'Backspace' && (e.target as HTMLInputElement).value === '') {
+    } else if (e.key === 'Backspace' && (e.target as HTMLTextAreaElement).value === '') {
       e.preventDefault();
       const items = this.current().filter((i) => i.id !== item.id);
       this.seal();
@@ -105,6 +107,6 @@ export class ChecklistItems {
   private focusItem(id: string): void {
     // Render now so keys typed right after Enter land in the new item.
     this.appRef.tick();
-    this.host.nativeElement.querySelector<HTMLInputElement>(`[data-item="${id}"]`)?.focus();
+    this.host.nativeElement.querySelector<HTMLTextAreaElement>(`[data-item="${id}"]`)?.focus();
   }
 }

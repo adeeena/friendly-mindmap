@@ -182,7 +182,7 @@ Afterwards sign in and check a board, its history and an attachment.
 
 nginx (`containers/nginx.conf`) separates two traffic classes:
 
-* **JSON API** (`/api/`): `client_max_body_size 3m` (the API accepts at most 2 MiB JSON), 60 s
+* **JSON API** (`/api/`): `client_max_body_size 17m` (the API accepts at most 16 MiB JSON), 60 s
   timeouts, never cached (`Cache-Control: no-store` from the API is passed through).
 * **Attachment upload parts** (`PUT /api/boards/:id/uploads/:id/parts/:n`) and **downloads**:
   `proxy_request_buffering off` / `proxy_buffering off` (streamed, no temp files), no nginx size

@@ -36,6 +36,84 @@ test('account tools float at the top-right with Log in at the far right', async 
   expect(settingsBox!.x + settingsBox!.width).toBeLessThanOrEqual(loginBox!.x + 1);
 });
 
+test('nested folder controls remain usable by touch and keyboard at phone, tablet, and desktop sizes', async ({ page }) => {
+  await openApp(page);
+  await page.setViewportSize({ width: 375, height: 812 });
+  await page.getByRole('button', { name: /^Open boards/ }).click();
+  const dialog = page.getByRole('dialog', { name: 'Boards' });
+  await dialog.getByLabel('New folder name').fill('Philips');
+  await dialog.getByRole('button', { name: 'Create folder' }).click();
+  await expect(dialog.locator('.bm-folder-name').filter({ hasText: 'Philips' })).toBeVisible();
+  await dialog.getByLabel('New folder name').fill('Projects');
+  await dialog.getByLabel('Parent folder').selectOption({ label: 'Philips' });
+  await dialog.getByRole('button', { name: 'Create folder' }).click();
+  await expect(dialog.locator('.bm-folder-name').filter({ hasText: 'Projects' })).toBeVisible();
+  const boardName = (await dialog.locator('.bm-board-title').first().textContent())?.trim();
+  expect(boardName).toBeTruthy();
+  const placement = dialog.getByLabel(`Move ${boardName} to folder`);
+  const boardId = (await placement.getAttribute('id'))!.replace('bm-board-folder-', '');
+  await placement.selectOption({ label: 'Philips / Projects' });
+
+  const toggle = dialog.getByRole('button', { name: 'Expand or collapse Philips' });
+  await expect(toggle).toHaveAttribute('aria-expanded', 'true');
+  await toggle.focus();
+  await page.keyboard.press('Enter');
+  await expect(toggle).toHaveAttribute('aria-expanded', 'false');
+  await expect(dialog.getByRole('button', { name: 'Expand or collapse Projects' })).toHaveCount(0);
+  await expect(dialog.getByLabel(`Move ${boardName} to folder`)).toHaveCount(0);
+  await page.keyboard.press('Enter');
+  await expect(toggle).toHaveAttribute('aria-expanded', 'true');
+
+  for (const viewport of [{ width: 375, height: 812 }, { width: 768, height: 1024 }, { width: 1280, height: 900 }]) {
+    await page.setViewportSize(viewport);
+    await expect(dialog.getByLabel(`Move ${boardName} to folder`)).toBeVisible();
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+    expect((await new AxeBuilder({ page }).include('.bm-boards').analyze()).violations).toEqual([]);
+  }
+
+  await dialog.getByRole('button', { name: 'Delete folder Philips' }).click();
+  const confirmation = page.getByRole('alertdialog', { name: 'Delete folder and contents?' });
+  await expect(confirmation).toContainText('2 folders');
+  await expect(confirmation).toContainText('1 board');
+  expect((await new AxeBuilder({ page }).include('[role="alertdialog"]').analyze()).violations).toEqual([]);
+  await confirmation.getByRole('button', { name: 'Cancel' }).click();
+  await expect(confirmation).toHaveCount(0);
+  await expect(dialog.getByRole('button', { name: 'Expand or collapse Philips' })).toBeVisible();
+  await expect(dialog.getByText(boardName!, { exact: true })).toBeVisible();
+  await dialog.getByRole('button', { name: 'Delete folder Philips' }).click();
+  await page.getByRole('alertdialog', { name: 'Delete folder and contents?' })
+    .getByRole('button', { name: 'Delete everything' }).click();
+  await expect(dialog.getByRole('button', { name: 'Expand or collapse Philips' })).toHaveCount(0);
+  await expect(dialog.locator(`#bm-board-folder-${boardId}`)).toHaveCount(0);
+});
+
+test('login explains missing fields and an operation in progress', async ({ page }) => {
+  let release!: () => void;
+  const pending = new Promise<void>((resolve) => { release = resolve; });
+  await page.route('**/api/auth/login', async (route) => {
+    await pending;
+    await route.fulfill({ status: 401, json: { error: { code: 'INVALID_CREDENTIALS' } } });
+  });
+  await openApp(page);
+  await page.getByRole('button', { name: 'Log in', exact: true }).click();
+  const dialog = page.getByRole('dialog', { name: 'Log in' });
+  const submit = dialog.getByRole('button', { name: 'Log in', exact: true });
+  await expect(submit).toBeDisabled();
+  await expect(dialog.getByText('Enter your username and password to log in.')).toBeVisible();
+  expect((await new AxeBuilder({ page }).analyze()).violations).toEqual([]);
+  await dialog.getByLabel('Username', { exact: true }).fill('test');
+  await expect(submit).toBeDisabled();
+  await dialog.getByLabel('Password', { exact: true }).fill('password');
+  await expect(submit).toBeEnabled();
+  await submit.click();
+  await expect(submit).toBeDisabled();
+  await expect(dialog.getByText('A workspace operation is in progress.')).toBeVisible();
+  expect((await new AxeBuilder({ page }).analyze()).violations).toEqual([]);
+  release();
+  await expect(dialog.getByText('Enter your username and password to log in.')).toBeVisible();
+  await expect(page.getByText('Invalid username or password.')).toBeVisible();
+});
+
 test('optional login isolates guest work, restores account cache, and locks stale-cookie reloads after logout', async ({ page }) => {
   const account = {
     account: { id: randomUUID(), username: 'test', display_name: 'Test Admin', role: 'admin' },
@@ -63,7 +141,7 @@ test('optional login isolates guest work, restores account cache, and locks stal
   await expect(dialog).toHaveCount(0);
   await expect(page.getByText('Test Admin', { exact: true })).toBeVisible();
   await expect(node(page, 'Guest only')).toHaveCount(0);
-  await expect(page.getByText('Cloud sync pending', { exact: true })).toBeVisible();
+  await expect(page.getByText('Cloud sync pending', { exact: true })).toHaveCount(0);
   await addRoot(page, 240, 240, 'Account only');
   await page.getByRole('button', { name: 'Log out', exact: true }).click();
   await expect(node(page, 'Guest only')).toBeVisible();
@@ -186,7 +264,7 @@ test('invalid login leaves guest content available and reports a generic error',
   const bounds = await toast.boundingBox();
   const viewport = page.viewportSize()!;
   expect(bounds).not.toBeNull();
-  expect(bounds!.width).toBeLessThanOrEqual(viewport.width / 2);
+  expect(bounds!.width).toBeLessThanOrEqual(viewport.width - 24);
   expect(Math.abs(bounds!.x + bounds!.width / 2 - viewport.width / 2)).toBeLessThanOrEqual(1);
   expect(bounds!.y + bounds!.height).toBeGreaterThan(viewport.height / 2);
   await expect(dialog.getByLabel('Password', { exact: true })).toHaveValue('');

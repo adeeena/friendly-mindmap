@@ -10,12 +10,14 @@ import { registerHistory } from './history';
 import { registerAttachments } from './attachments';
 import { ObjectStorage } from './object-storage';
 import { registerUploads } from './uploads';
+import { registerFolders } from './folders';
 
 export function buildApp(pool: Pool, migrations: readonly Migration[], options: FastifyServerOptions = {}, authConfig: AuthConfig = readAuthConfig(), storage?: ObjectStorage) {
-  const app = Fastify({ logger: loggerOptions, bodyLimit: 2 * 1024 * 1024, ...options });
+  const app = Fastify({ logger: loggerOptions, bodyLimit: 16 * 1024 * 1024, ...options });
   const auth = registerAuth(app, pool, authConfig);
   registerAccount(app, pool, auth);
   registerBoards(app, pool, auth, storage);
+  registerFolders(app, pool, auth);
   registerHistory(app, pool, auth, storage);
   if (storage) {
     registerAttachments(app, pool, auth, storage);

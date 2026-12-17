@@ -63,12 +63,8 @@ export class EditorActions {
       return;
     }
     if (!this.workspace.account()) return;
-    const before = this.workspace.recoveryMessage();
     const result = await this.workspace.syncBoardNow(local.boardId, local.revision);
-    const recovery = this.workspace.recoveryMessage();
-    if (result === 'acknowledged' && recovery && recovery !== before) {
-      this.toaster.show(t('toast.cloudConflict'), 'warning', 8000);
-    } else if (result === 'acknowledged') {
+    if (result === 'acknowledged') {
       return;
     } else if (result === 'auth-required') {
       this.toaster.show(t('toast.cloudAuth'), 'error', 8000);

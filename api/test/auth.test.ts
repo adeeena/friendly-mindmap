@@ -54,6 +54,11 @@ test('sessions rotate, enforce CSRF/origin, expire, revoke and never register', 
     assert.notEqual(stored.rows[0]?.['csrf_hash'], first.json().csrfToken);
     const session = await app.inject({ url: '/api/auth/session', headers: { cookie: cookieHeader } });
     assert.equal(session.json().csrfToken, first.json().csrfToken);
+    const otherDevice = await login();
+    const deviceCookie = otherDevice.cookies[0]!;
+    const deviceHeaders = { cookie: `${deviceCookie.name}=${deviceCookie.value}` };
+    assert.equal((await app.inject({ url: '/api/auth/session', headers: deviceHeaders })).statusCode, 200);
+    assert.equal((await app.inject({ url: '/api/auth/session', headers: { cookie: cookieHeader } })).statusCode, 200);
     assert.equal((await app.inject({ url: '/api/boards', headers: {
       cookie: cookieHeader, 'x-session-id': first.json().sessionId,
     } })).statusCode, 200);
@@ -69,9 +74,12 @@ test('sessions rotate, enforce CSRF/origin, expire, revoke and never register', 
     assert(cookie2 && cookie2.value !== cookie1.value);
     assert.equal((await app.inject({ url: '/api/auth/session', headers: { cookie: cookieHeader } })).statusCode, 401);
     const headers2 = { origin, cookie: `${cookie2.name}=${cookie2.value}`, 'x-csrf-token': second.json().csrfToken as string };
-    assert.equal((await app.inject({ url: '/api/boards', headers: {
+    const changedSession = await app.inject({ url: '/api/boards', headers: {
       ...headers2, 'x-session-id': first.json().sessionId,
-    } })).statusCode, 401);
+    } });
+    assert.equal(changedSession.statusCode, 401);
+    assert.equal(changedSession.json().error.code, 'SESSION_CHANGED');
+    assert.equal((await app.inject({ url: '/api/auth/session', headers: deviceHeaders })).statusCode, 200);
     assert.equal((await app.inject({
       method: 'POST', url: '/api/auth/logout', headers: headers2, payload: { sessionId: first.json().sessionId },
     })).statusCode, 204);

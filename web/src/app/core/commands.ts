@@ -176,6 +176,11 @@ export function deleteSubtrees(doc: BoardDoc, ids: NodeId[]): Set<NodeId> {
   for (const [lid, link] of Object.entries(doc.links)) {
     if (removed.has(link.from) || removed.has(link.to)) delete doc.links[lid];
   }
+  if (doc.references) {
+    for (const [id, reference] of Object.entries(doc.references)) {
+      if (removed.has(reference.from)) delete doc.references[id];
+    }
+  }
   return removed;
 }
 
@@ -198,10 +203,6 @@ export const setEmoji = (doc: BoardDoc, id: NodeId, emoji: string | undefined) =
   updateNode(doc, id, { emoji });
 export const setNote = (doc: BoardDoc, id: NodeId, note: RichDoc | undefined) =>
   updateNode(doc, id, { note });
-export const setTodo = (doc: BoardDoc, id: NodeId, todo: boolean) =>
-  updateNode(doc, id, { todo: todo || undefined });
-export const setChecked = (doc: BoardDoc, id: NodeId, checked: boolean) =>
-  updateNode(doc, id, { checked });
 export const setCollapsed = (doc: BoardDoc, id: NodeId, collapsed: boolean) =>
   updateNode(doc, id, { collapsed: collapsed || undefined });
 export const setItems = (doc: BoardDoc, id: NodeId, items: ChecklistItem[]) =>
